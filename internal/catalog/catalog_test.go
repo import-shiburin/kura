@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"os"
@@ -9,16 +10,6 @@ import (
 	"testing"
 )
 
-func catalogOf(recs ...*Record) *Catalog {
-	c := New()
-	c.Add(recs...)
-	return c
-}
-
-// TestAddOrdersVersionsRegardlessOfArrival is what the insertion search in Add
-// is for. Every query reads a path's versions as generation-ascending, so a
-// record arriving out of order would otherwise make Lookup answer from an older
-// version than the one on media.
 func TestAddOrdersVersionsRegardlessOfArrival(t *testing.T) {
 	c := New()
 	c.Add(&Record{Path: "/storage/x", Size: 30, Gen: 3})
@@ -48,16 +39,8 @@ func findPath(recs []*Record, path string) *Record {
 	return nil
 }
 
-// history builds a catalog covering three generations of one small tree:
-//
-//	gen 1: a, b, c written
-//	gen 2: b edited (new version on a new volume), c deleted
-//	gen 3: d written, a deleted
-//
-// Nothing is ever removed from the catalog, matching the fact that nothing is
-// ever reclaimed from the media.
 func history() *Catalog {
-	return catalogOf(
+	return New(
 		&Record{Path: "/storage/a", Size: 10, Volume: "LTO001", Gen: 1, DeletedGen: 3},
 		&Record{Path: "/storage/b", Size: 20, Volume: "LTO001", Gen: 1},
 		&Record{Path: "/storage/b", Size: 25, Volume: "LTO002", Gen: 2},
@@ -96,9 +79,6 @@ func TestAtReconstructsPastGenerations(t *testing.T) {
 	}
 }
 
-// TestAtPicksTheVersionOfTheDay is the part that makes this a real
-// point-in-time restore rather than just an undelete: an edited file must come
-// back as the version that was current then, from the volume that held it.
 func TestAtPicksTheVersionOfTheDay(t *testing.T) {
 	cat := history()
 
@@ -136,12 +116,10 @@ func TestLookupReturnsOnlyLiveVersions(t *testing.T) {
 	}
 }
 
-// TestDeletionAfterRewriteStaysDeleted is the case that breaks if liveness is
-// read off individual records instead of the newest version of a path. A file
-// written, later rewritten, then deleted leaves an untombstoned first version
-// behind; treating that as live would resurrect the path.
+// TestDeletionAfterRewriteStaysDeleted: a path written, rewritten, then deleted
+// came back live from its untombstoned first version.
 func TestDeletionAfterRewriteStaysDeleted(t *testing.T) {
-	cat := catalogOf(
+	cat := New(
 		&Record{Path: "/storage/x", Size: 10, Volume: "LTO001", Gen: 1},
 		&Record{Path: "/storage/x", Size: 15, Volume: "LTO002", Gen: 3, DeletedGen: 4},
 	)
@@ -163,7 +141,6 @@ func TestDeletionAfterRewriteStaysDeleted(t *testing.T) {
 			t.Errorf("At(%d): the path was gone, but got size %d from %s", g, r.Size, r.Volume)
 		}
 	}
-	// The version of the day, not merely the latest surviving one.
 	if r := findPath(cat.At(2), "/storage/x"); r == nil || r.Size != 10 || r.Volume != "LTO001" {
 		t.Errorf("At(2) should give the 10-byte version on LTO001, got %+v", r)
 	}
@@ -172,10 +149,6 @@ func TestDeletionAfterRewriteStaysDeleted(t *testing.T) {
 	}
 }
 
-// TestLostVersionIsFlaggedNotOmitted is DESIGN §5.1 consequences 2 and 3. A
-// damaged volume must not make a path quietly disappear from a point-in-time
-// query — that is the difference between "1,247 objects unavailable" and a
-// short tree that looks complete.
 func TestLostVersionIsFlaggedNotOmitted(t *testing.T) {
 	cat := history()
 	b := findPath(cat.At(1), "/storage/b")
@@ -188,23 +161,18 @@ func TestLostVersionIsFlaggedNotOmitted(t *testing.T) {
 	if !got.IsLost() {
 		t.Error("the returned record should carry its loss marker")
 	}
-	// It still knows what it was, which is what lets the content be recognised
-	// if it ever turns up again.
 	if got.Size != 20 || got.Volume != "LTO001" {
 		t.Errorf("a lost record must keep its size and volume, got %d on %s", got.Size, got.Volume)
 	}
 
-	// Lookup and LiveRecords likewise: the path exists, it just cannot be
-	// produced. Diff needs to see the record in order to rewrite it.
+	newest, _ := cat.Lookup("/storage/b")
+	newest.MarkLost(Lost{Gen: 9, Reason: LostMedia, Detail: "LTO002 unreadable during verify"})
 	live := findPath(cat.LiveRecords(), "/storage/b")
-	if live == nil {
+	if live == nil || !live.IsLost() {
 		t.Error("a lost version must still appear in LiveRecords, or Diff can never re-protect it")
 	}
 }
 
-// TestLossIsPerVersionNotPerPath is why the marker sits on the record. One
-// damaged volume must not condemn a path that a later generation rewrote
-// somewhere else.
 func TestLossIsPerVersionNotPerPath(t *testing.T) {
 	cat := history()
 	for _, r := range cat.OnVolume("LTO001") {
@@ -222,10 +190,6 @@ func TestLossIsPerVersionNotPerPath(t *testing.T) {
 	}
 }
 
-// TestOnVolumeCoversSupersededAndTombstonedVersions is the query damage
-// assessment runs. Restricting it to live records would silently spare every
-// historical version the volume held, which is exactly what reclamation
-// destroys and what a media failure takes away.
 func TestOnVolumeCoversSupersededAndTombstonedVersions(t *testing.T) {
 	cat := history()
 
@@ -234,17 +198,14 @@ func TestOnVolumeCoversSupersededAndTombstonedVersions(t *testing.T) {
 	for _, r := range got {
 		paths = append(paths, r.Path)
 	}
-	// a (tombstoned at gen 3), b (superseded at gen 2), c (tombstoned at gen 2).
 	want := "/storage/a,/storage/b,/storage/c"
 	if strings.Join(paths, ",") != want {
 		t.Errorf("OnVolume(LTO001) = %v, want %s", paths, want)
 	}
 }
 
-// TestOnVolumeFindsSplitFiles guards the case where Volume alone is empty and
-// the volumes are named only in Parts.
 func TestOnVolumeFindsSplitFiles(t *testing.T) {
-	cat := catalogOf(&Record{Path: "/storage/split.iso", Size: 900, Gen: 1, Parts: []Part{
+	cat := New(&Record{Path: "/storage/split.iso", Size: 900, Gen: 1, Parts: []Part{
 		{Volume: "LTO001", Offset: 0, Length: 400},
 		{Volume: "LTO002", Offset: 400, Length: 500},
 	}})
@@ -259,11 +220,8 @@ func TestOnVolumeFindsSplitFiles(t *testing.T) {
 	}
 }
 
-// TestOnVolumeIgnoresUnwrittenRecords stops an empty volume name from sweeping
-// up everything not yet on media. OnVolume decides what a damaged volume cost,
-// so a wrong answer here re-sources the whole archive or none of it.
 func TestOnVolumeIgnoresUnwrittenRecords(t *testing.T) {
-	cat := catalogOf(
+	cat := New(
 		&Record{Path: "/storage/pending", Size: 10, Gen: 1},
 		&Record{Path: "/storage/written", Size: 10, Volume: "LTO001", Gen: 1},
 	)
@@ -272,59 +230,20 @@ func TestOnVolumeIgnoresUnwrittenRecords(t *testing.T) {
 	}
 }
 
-// TestReclamationCannotBeCleared keeps the two loss reasons apart where it
-// matters. A media marker is a current assessment and comes off when the object
-// reads; an erased volume is not a matter of opinion.
-func TestReclamationCannotBeCleared(t *testing.T) {
-	damaged := &Record{Path: "/storage/a", Gen: 1}
-	damaged.MarkLost(Lost{Gen: 9, Reason: LostMedia, Detail: "read failed"})
-	if err := damaged.ClearLost(); err != nil {
-		t.Errorf("a media marker should clear when the object reads again: %v", err)
-	}
-	if damaged.IsLost() {
-		t.Error("the marker should be gone")
-	}
-
-	erased := &Record{Path: "/storage/b", Gen: 1}
-	erased.MarkLost(Lost{Gen: 12, Reason: LostReclaimed, Detail: "LTO001 reclaimed for capacity"})
-	if err := erased.ClearLost(); err == nil {
-		t.Error("a reclamation must not be clearable: the bytes were erased on purpose")
-	}
-	if !erased.IsLost() {
-		t.Error("the reclamation marker must survive the refused clear")
-	}
-
-	if err := (&Record{}).ClearLost(); err != nil {
-		t.Errorf("clearing an unmarked record is not an error: %v", err)
-	}
-}
-
-// TestMarkLostKeepsTheFirstMediaFindingButEscalates protects the discovery date
-// a degradation trend is read from, while letting reclamation state the harder
-// fact.
-func TestMarkLostKeepsTheFirstMediaFindingButEscalates(t *testing.T) {
+func TestMarkLostKeepsTheFirstFinding(t *testing.T) {
 	r := &Record{Path: "/storage/a", Gen: 1}
 	r.MarkLost(Lost{Gen: 9, Reason: LostMedia, Detail: "first failure"})
 	r.MarkLost(Lost{Gen: 11, Reason: LostMedia, Detail: "seen again"})
 	if r.Lost.Gen != 9 || r.Lost.Detail != "first failure" {
 		t.Errorf("a repeat finding overwrote the original discovery: %+v", r.Lost)
 	}
-
-	r.MarkLost(Lost{Gen: 12, Reason: LostReclaimed, Detail: "volume erased"})
-	if r.Lost.Reason != LostReclaimed {
-		t.Errorf("reclamation should escalate over a media marker, got %q", r.Lost.Reason)
-	}
 }
 
-// TestRoundTrip checks that a catalog survives the trip to disk intact,
-// including the split-file records a restore depends on and the two fields the
-// planner's schema did not have.
 func TestRoundTrip(t *testing.T) {
 	recs := []*Record{
 		{Path: "/storage/b.mkv", Size: 200, ModTime: 2, Hash: "bb", HashKind: HashKindSample, Volume: "LTO002", Gen: 3},
 		{Path: "/storage/a.mkv", Size: 100, ModTime: 1, Hash: "aa", HashKind: HashKindSample, Volume: "LTO001", Gen: 3,
-			Object: "9f86d081884c7d65", Cipher: "aes-256-gcm"},
-		{Path: "/storage/link", Size: 0, Link: "/storage/a.mkv", Gen: 3},
+			Object: "9f86d081884c7d65"},
 		{Path: "/storage/gone.mkv", Size: 50, Volume: "LTO001", Gen: 1,
 			Lost: &Lost{Gen: 4, Reason: LostMedia, Detail: "LTO001 unreadable during verify 2026-09-03"}},
 		{Path: "/storage/split.iso", Size: 900, Gen: 3, Parts: []Part{
@@ -335,7 +254,7 @@ func TestRoundTrip(t *testing.T) {
 
 	for _, name := range []string{"catalog.jsonl", "catalog.jsonl.gz"} {
 		path := filepath.Join(t.TempDir(), name)
-		if err := Write(path, Header{Generation: 3, Note: "test"}, recs); err != nil {
+		if err := Write(path, Header{Generation: 3}, recs); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		got, err := Load(path)
@@ -348,7 +267,6 @@ func TestRoundTrip(t *testing.T) {
 		if len(got.Records) != len(recs) {
 			t.Fatalf("%s: wrote %d records, read %d", name, len(recs), len(got.Records))
 		}
-		// Records come back in path order regardless of input order.
 		if got.Records[0].Path != "/storage/a.mkv" {
 			t.Errorf("%s: records are not path-sorted, first is %s", name, got.Records[0].Path)
 		}
@@ -356,9 +274,9 @@ func TestRoundTrip(t *testing.T) {
 		if !ok || len(split.Parts) != 2 || split.Parts[1].Offset != 400 || split.Parts[1].Volume != "LTO002" {
 			t.Errorf("%s: split record did not survive: %+v", name, split)
 		}
-		enc, ok := got.Lookup("/storage/a.mkv")
-		if !ok || enc.Cipher != "aes-256-gcm" || enc.ObjectName() != "9f86d081884c7d65" {
-			t.Errorf("%s: the per-object cipher and object name did not survive: %+v", name, enc)
+		moved, ok := got.Lookup("/storage/a.mkv")
+		if !ok || moved.Object != "9f86d081884c7d65" {
+			t.Errorf("%s: the object name did not survive: %+v", name, moved)
 		}
 		lost, ok := got.Lookup("/storage/gone.mkv")
 		if !ok || !lost.IsLost() || lost.Lost.Reason != LostMedia || lost.Lost.Gen != 4 {
@@ -367,16 +285,12 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
-// TestRecordJSONStaysMinimal keeps the promise the field names are for: a
-// catalog has 1.66 M lines and has to stay readable in a text editor. An
-// ordinary record should carry no marker fields at all, which is also what
-// makes Lost a pointer rather than a value.
 func TestRecordJSONStaysMinimal(t *testing.T) {
 	b, err := json.Marshal(&Record{Path: "/storage/a", Size: 10, ModTime: 1, Volume: "LTO001", Gen: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, absent := range []string{"lost", "cipher", "object", "parts", "deleted_gen"} {
+	for _, absent := range []string{"lost", "object", "parts", "deleted_gen"} {
 		if strings.Contains(string(b), `"`+absent+`"`) {
 			t.Errorf("an ordinary record should not carry %q: %s", absent, b)
 		}
@@ -406,10 +320,6 @@ func TestLoadMissingFileIsFirstGeneration(t *testing.T) {
 	}
 }
 
-// TestWriteReplacesAtomically is the reason Write goes through a temporary
-// file. A failed write must leave the previous catalog readable: it is the only
-// record of where the bytes are, and losing it strands every volume on the
-// shelf.
 func TestWriteReplacesAtomically(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores the directory permissions this test uses to force a failure")
@@ -423,8 +333,6 @@ func TestWriteReplacesAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A read-only directory stands in for a full disk: the new catalog cannot
-	// be staged, so the old one must survive untouched.
 	if err := os.Chmod(dir, 0o500); err != nil {
 		t.Fatal(err)
 	}
@@ -447,8 +355,6 @@ func TestWriteReplacesAtomically(t *testing.T) {
 	}
 }
 
-// TestWriteLeavesNoTemporaryFileBehind keeps a run of failed writes from
-// filling the catalog directory with debris.
 func TestWriteLeavesNoTemporaryFileBehind(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "catalog.jsonl")
@@ -486,24 +392,10 @@ func TestVolumesListsEveryMediumARecordDependsOn(t *testing.T) {
 	}
 }
 
-// TestObjectNameFallsBackToPath covers the plain-archive layout, where an
-// object is stored under its own path and no name is recorded.
-func TestObjectNameFallsBackToPath(t *testing.T) {
-	if got := (&Record{Path: "/storage/a"}).ObjectName(); got != "/storage/a" {
-		t.Errorf("ObjectName() = %q, want the path", got)
-	}
-	if got := (&Record{Path: "/storage/a", Object: "abc123"}).ObjectName(); got != "abc123" {
-		t.Errorf("ObjectName() = %q, want the recorded object name", got)
-	}
-}
-
-// Tombstone is the producer side of DESIGN §5, and it went missing for long
-// enough to be worth naming: DeletedGen, Tombstoned, GoneBy, At and Diff were
-// all built and all tested, against records whose DeletedGen the tests set by
-// hand. Nothing ever set it in anger, so `at-gen` listed files deleted
-// generations ago and a restore of the newest generation recreated them.
+// TestTombstoneMarksPathsAsGone: nothing set DeletedGen, so at-gen listed files
+// deleted generations ago and restore recreated them.
 func TestTombstoneMarksPathsAsGone(t *testing.T) {
-	cat := catalogOf(
+	cat := New(
 		&Record{Path: "/storage/x", Size: 10, Volume: "LTO001", Gen: 1},
 		&Record{Path: "/storage/y", Size: 20, Volume: "LTO001", Gen: 1},
 	)
@@ -525,22 +417,18 @@ func TestTombstoneMarksPathsAsGone(t *testing.T) {
 	}
 }
 
-// The rule DESIGN §5 calls load-bearing: existence is a property of the newest
-// version. Marking every version instead would take the path out of every past
-// generation too, which is the opposite of what an archive that never reclaims
-// space is for.
 func TestTombstoneMarksOnlyTheNewestVersion(t *testing.T) {
-	cat := catalogOf(
+	cat := New(
 		&Record{Path: "/storage/x", Size: 10, Volume: "LTO001", Gen: 1},
 		&Record{Path: "/storage/x", Size: 15, Volume: "LTO002", Gen: 3},
 	)
 	cat.Tombstone([]string{"/storage/x"}, 5)
 
 	versions := cat.Versions("/storage/x")
-	if versions[0].Tombstoned() {
+	if versions[0].DeletedGen != 0 {
 		t.Error("the generation-1 version was tombstoned; its bytes are still the right answer for generations 1 and 2")
 	}
-	if !versions[1].Tombstoned() {
+	if versions[1].DeletedGen == 0 {
 		t.Error("the newest version was not tombstoned")
 	}
 	if r := findPath(cat.At(2), "/storage/x"); r == nil || r.Size != 10 {
@@ -548,12 +436,8 @@ func TestTombstoneMarksOnlyTheNewestVersion(t *testing.T) {
 	}
 }
 
-// Deletions belong to a generation, not to a cartridge, so the writer applies
-// them once per volume of that generation. Re-marking has to be free, and must
-// never move a tombstone forward onto a later generation than the one the path
-// actually disappeared in.
 func TestTombstoneIsIdempotent(t *testing.T) {
-	cat := catalogOf(&Record{Path: "/storage/x", Size: 10, Volume: "LTO001", Gen: 1})
+	cat := New(&Record{Path: "/storage/x", Size: 10, Volume: "LTO001", Gen: 1})
 
 	if n := cat.Tombstone([]string{"/storage/x"}, 2); n != 1 {
 		t.Fatalf("first Tombstone marked %d, want 1", n)
@@ -568,22 +452,15 @@ func TestTombstoneIsIdempotent(t *testing.T) {
 	}
 }
 
-// A path the catalog has never heard of is not an error. The writer applies the
-// plan's deletion list on every volume, and a plan can outlive the catalog
-// state it was computed against.
 func TestTombstoneIgnoresUnknownPaths(t *testing.T) {
-	cat := catalogOf(&Record{Path: "/storage/x", Size: 10, Gen: 1})
+	cat := New(&Record{Path: "/storage/x", Size: 10, Gen: 1})
 	if n := cat.Tombstone([]string{"/storage/nope", ""}, 2); n != 0 {
 		t.Errorf("Tombstone marked %d records for paths that do not exist, want 0", n)
 	}
 }
 
-// Diff already treats a tombstoned record as absent, so a path that comes back
-// is genuinely new rather than unchanged. Worth pinning: it is what makes a
-// delete-then-restore cycle write the bytes again instead of trusting a record
-// whose path no longer exists.
 func TestATombstonedPathThatReturnsIsNotFoundLive(t *testing.T) {
-	cat := catalogOf(&Record{Path: "/storage/x", Size: 10, Gen: 1})
+	cat := New(&Record{Path: "/storage/x", Size: 10, Gen: 1})
 	cat.Tombstone([]string{"/storage/x"}, 2)
 
 	if _, ok := cat.Lookup("/storage/x"); ok {
@@ -596,10 +473,6 @@ func TestATombstonedPathThatReturnsIsNotFoundLive(t *testing.T) {
 	}
 }
 
-// TestReadHeaderCostsOneLine is why ReadHeader exists rather than Load: every
-// command has to resolve which archive a workdir holds before it does anything
-// else, and Load pulls in 1.16 GB of heap and six seconds at the real
-// archive's 1.66 M paths to answer it.
 func TestReadHeaderCostsOneLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "catalog.jsonl.gz")
 	want := Header{Format: Format, Archive: "0123456789abcdef", Generation: 7}
@@ -620,38 +493,34 @@ func TestReadHeaderCostsOneLine(t *testing.T) {
 	}
 }
 
-// TestReadHeaderSaysWhenThereIsNoHeader. Load treats the header as optional and
-// answers with a zero value, which a caller asking "which archive is this?"
-// cannot tell apart from an archive with no ID. ReadHeader has to be explicit
-// or a headerless catalog would silently resolve as anonymous.
-func TestReadHeaderSaysWhenThereIsNoHeader(t *testing.T) {
+func TestAHeaderlessCatalogIsRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "headerless.jsonl")
 	if err := os.WriteFile(path, []byte(`{"path":"/a","size":1}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := ReadHeader(path); !errors.Is(err, ErrNoHeader) {
-		t.Fatalf("a headerless catalog gave %v, wanted ErrNoHeader", err)
+	if _, err := ReadHeader(path); !errors.Is(err, errNoHeader) {
+		t.Errorf("ReadHeader gave %v, wanted errNoHeader", err)
+	}
+	if _, err := Load(path); !errors.Is(err, errNoHeader) {
+		t.Errorf("Load gave %v, wanted errNoHeader", err)
 	}
 }
 
-// TestReadHeaderOnAnEmptyFile: a catalog that exists but holds nothing is what
-// an interrupted first write can leave, and it has no identity to report.
 func TestReadHeaderOnAnEmptyFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "empty.jsonl")
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := ReadHeader(path); !errors.Is(err, ErrNoHeader) {
-		t.Fatalf("an empty catalog gave %v, wanted ErrNoHeader", err)
+	if _, err := ReadHeader(path); !errors.Is(err, errNoHeader) {
+		t.Errorf("ReadHeader gave %v, wanted errNoHeader", err)
+	}
+	if _, err := Load(path); !errors.Is(err, errNoHeader) {
+		t.Errorf("Load gave %v, wanted errNoHeader", err)
 	}
 }
 
-// TestReadHeaderOnAMissingFile hands the error back rather than reporting an
-// anonymous archive. Load treats a missing catalog as an empty one — that is
-// the first generation — but a caller resolving identity has to know the
-// difference between "no archive here" and "nothing written yet".
 func TestReadHeaderOnAMissingFile(t *testing.T) {
 	_, err := ReadHeader(filepath.Join(t.TempDir(), "absent.jsonl.gz"))
 	if !os.IsNotExist(err) {
@@ -659,9 +528,6 @@ func TestReadHeaderOnAMissingFile(t *testing.T) {
 	}
 }
 
-// TestReadHeaderOnCorruptGzip. The identity read happens before anything else,
-// so it is the first thing to meet a damaged local catalog, and saying "gzip"
-// points at the file rather than at the archive.
 func TestReadHeaderOnCorruptGzip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "truncated.jsonl.gz")
 	if err := os.WriteFile(path, []byte("not gzip at all"), 0o600); err != nil {
@@ -674,9 +540,6 @@ func TestReadHeaderOnCorruptGzip(t *testing.T) {
 	}
 }
 
-// TestReadHeaderOnAMalformedHeader: the line looks like a header — it carries a
-// _format — but does not parse. Reporting that as "no header" would send the
-// operator looking for a missing line rather than a broken one.
 func TestReadHeaderOnAMalformedHeader(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bad.jsonl")
 	if err := os.WriteFile(path, []byte(`{"_format":"kura-catalog/1","timeline":7}`+"\n"), 0o600); err != nil {
@@ -684,10 +547,77 @@ func TestReadHeaderOnAMalformedHeader(t *testing.T) {
 	}
 
 	_, err := ReadHeader(path)
-	if err == nil || errors.Is(err, ErrNoHeader) {
+	if err == nil || errors.Is(err, errNoHeader) {
 		t.Fatalf("a malformed header gave %v, wanted a parse error", err)
 	}
 	if !strings.Contains(err.Error(), "catalog header") {
 		t.Errorf("the error should name what failed to parse: %v", err)
+	}
+}
+
+func TestRecordGenerationKeepsTheCyclesOriginalPlan(t *testing.T) {
+	h := Header{Timeline: []GenerationInfo{{Gen: 1, Plan: "plan-a", Volumes: []string{"AAA001"}}}}
+
+	h.RecordGeneration(1, "AAA002", "plan-b")
+
+	g := h.Timeline[0]
+	if g.Plan != "plan-a" {
+		t.Errorf("the cycle's plan was overwritten with %q", g.Plan)
+	}
+	if len(g.Volumes) != 2 || g.Volumes[1] != "AAA002" {
+		t.Errorf("the new volume should have joined the cycle, got %v", g.Volumes)
+	}
+}
+
+// TestAGenerationThatWroteNoVolumeIsStillDated: a cycle that only deleted or
+// moved files got no timeline entry.
+func TestAGenerationThatWroteNoVolumeIsStillDated(t *testing.T) {
+	var h Header
+	h.RecordGeneration(2, "", "plan-2")
+	h.RecordGeneration(2, "", "plan-2")
+	if len(h.Timeline) != 1 {
+		t.Fatalf("timeline %+v, want one entry", h.Timeline)
+	}
+	if g := h.Timeline[0]; g.Written == "" || g.Plan != "plan-2" || len(g.Volumes) != 0 {
+		t.Errorf("entry %+v, want dated, naming its plan, with no volumes", g)
+	}
+}
+
+// TestAddReplacesAVersionAtTheSameGeneration: a rerun of a written volume kept
+// every file twice.
+func TestAddReplacesAVersionAtTheSameGeneration(t *testing.T) {
+	c := New()
+	c.Add(&Record{Path: "/a", Size: 1, Gen: 1, FullHash: "first"})
+	c.Add(&Record{Path: "/a", Size: 1, Gen: 1, FullHash: "rerun"})
+	c.Add(&Record{Path: "/a", Size: 1, Gen: 2, FullHash: "next"})
+	if len(c.Records) != 2 || len(c.Versions("/a")) != 2 {
+		t.Fatalf("%d records, %d versions; want one per generation", len(c.Records), len(c.Versions("/a")))
+	}
+	if r := c.At(1)[0]; r.FullHash != "rerun" {
+		t.Errorf("generation 1 holds %q, want the later record", r.FullHash)
+	}
+}
+
+// TestALeadingBlankLineDoesNotHideTheHeader: a leading blank line made Load
+// read the header as a record, and the next save lost the archive's identity.
+func TestALeadingBlankLineDoesNotHideTheHeader(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.jsonl.gz")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(f)
+	gz.Write([]byte("\n{\"_format\":\"kura-catalog/1\",\"archive\":\"abc\",\"generation\":1}\n{\"path\":\"/x\",\"size\":1,\"mtime\":1,\"gen\":1}\n"))
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Header.Archive != "abc" || len(c.Records) != 1 {
+		t.Errorf("Load read archive %q and %d records, want abc and 1", c.Header.Archive, len(c.Records))
 	}
 }

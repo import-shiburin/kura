@@ -1,10 +1,5 @@
 name: ci
 
-# The e2e suite is sharded across runners because that is the whole point of
-# one derivation per scenario: adding the fiftieth scenario should add a job,
-# not lengthen an existing one. The matrix is read from the scenario directory,
-# so a new scenario appears in CI without this file being edited.
-
 on:
   push:
     branches: [main]
@@ -16,7 +11,7 @@ concurrency:
 
 jobs:
   unit:
-    name: unit tests and coverage floors
+    name: gofmt, vet and unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,17 +23,8 @@ jobs:
       - name: gofmt and go vet
         run: nix build -L .#checks.x86_64-linux.gofmt
 
-      - name: covcheck's own tests
-        run: nix build -L .#checks.x86_64-linux.covcheck
-
       - name: unit coverage
         run: nix build -L .#checks.x86_64-linux.unit --out-link unit-coverage
-
-      - name: report
-        run: |
-          nix run .#covcheck -- report -i unit-coverage/unit.profile -root .
-          nix run .#covcheck -- report -i unit-coverage/unit.profile -root . \
-            -format markdown >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -69,8 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # NixOS VM tests need KVM. The runner has the device but not the
-      # permissions, which is a udev rule rather than a capability problem.
+      # the runner has /dev/kvm, but not the permission to open it
       - name: enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
@@ -108,26 +93,15 @@ jobs:
         with:
           path: counters
 
-      # Every artifact is a directory of raw covdata counters, whatever
-      # produced them. Merging is one command over all of them.
       - name: merge and gate
         run: |
-          dirs=$(find counters -mindepth 1 -maxdepth 1 -type d | paste -sd,)
-          echo "merging: $dirs"
-          nix develop --command bash -c "
-            go tool covdata textfmt -i='$dirs' -o=merged.profile
-            go tool cover -html=merged.profile -o=coverage.html
-            covcheck report -i merged.profile -root . -format markdown >> '$GITHUB_STEP_SUMMARY'
-            covcheck uncovered -i merged.profile -root . -n 30 > uncovered.txt
-            covcheck gate -i merged.profile -root . -v
-          "
+          nix run .#covcheck -- merge coverage counters/*
+          { echo '```'; cat coverage/report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          nix run .#covcheck -- gate coverage/merged.profile
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: coverage-report
-          path: |
-            merged.profile
-            coverage.html
-            uncovered.txt
+          path: coverage
           retention-days: 30

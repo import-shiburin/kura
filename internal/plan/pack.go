@@ -1,62 +1,41 @@
 package plan
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
+	"kura/internal/catalog"
 	"kura/internal/scan"
 )
 
-// Volume is one unit of media in the plan: what the packer decided goes on it,
-// before anything has been mounted or written.
+// Volume is what the packer decided goes on one unit of media.
 type Volume struct {
 	ID       string `json:"id"`
-	Capacity int64  `json:"capacity"` // usable bytes, already net of Reserved
+	Capacity int64  `json:"capacity"` // usable bytes, net of Reserved
 	Reserved int64  `json:"reserved"`
 	Used     int64  `json:"used"`
-	Existing bool   `json:"existing"` // a partially-filled volume carried over
 
-	// Items is the grouped view, for reading the plan by eye.
-	Items  []Item      `json:"items"`
-	Splits []SplitPart `json:"splits,omitempty"`
-
-	// Entries is the flat, authoritative list the writer consumes: every byte
-	// range destined for this volume, in path order.
-	Entries []Entry `json:"entries"`
+	Items   []Item  `json:"items"` // the grouped view, for reading the plan by eye
+	Splits  []Entry `json:"-"`
+	Entries []Entry `json:"entries"` // all a writer reads: Item.Files is not in the plan file
 }
 
 // Entry is one file, or one fragment of a split file, bound for a volume.
 type Entry struct {
-	Path string `json:"path"`
-	// Source is where the writer must read the bytes from, set only when that
-	// differs from Path — which is the case when the plan was made against a
-	// snapshot of the live tree.
-	Source  string `json:"source,omitempty"`
-	Size    int64  `json:"size"`
-	ModTime int64  `json:"mtime"`
-	Hash    string `json:"hash,omitempty"`
+	Path      string `json:"path"`
+	Source    string `json:"source,omitempty"` // when not Path: a snapshot, or a symlinked root
+	Size      int64  `json:"size"`             // a fragment's own length when split
+	ModTime   int64  `json:"mtime"`
+	Container string `json:"container,omitempty"` // the tar this file goes inside
 
-	// Container names the tar this file will be written inside, empty when it
-	// gets an object of its own.
-	//
-	// The plan decides this rather than the writer because the decision needs
-	// the item grouping, and Item.Files does not survive the trip through the
-	// plan file — Entries is the authoritative list precisely so the same
-	// bytes are not written twice. Recording it also makes a dry run able to
-	// say exactly which containers a cycle will create.
-	Container string `json:"container,omitempty"`
-
-	// Offset, Length and the part numbers are set only for split files, where
-	// Size is the fragment and FileSize is the whole file it belongs to.
 	Offset   int64 `json:"offset,omitempty"`
-	Length   int64 `json:"length,omitempty"`
 	Part     int   `json:"part,omitempty"`
 	OfParts  int   `json:"of_parts,omitempty"`
-	FileSize int64 `json:"file_size,omitempty"`
+	FileSize int64 `json:"file_size,omitempty"` // the whole file a fragment belongs to
 }
 
-// ReadFrom is where the writer must read an entry's bytes from: the snapshot it
-// was planned against when there is one, otherwise the path itself.
 func (e *Entry) ReadFrom() string {
 	if e.Source != "" {
 		return e.Source
@@ -64,125 +43,58 @@ func (e *Entry) ReadFrom() string {
 	return e.Path
 }
 
-// Split reports whether this entry is a fragment rather than a whole file.
 func (e *Entry) Split() bool { return e.OfParts > 1 }
 
-// Free is the space still available on the volume.
 func (v *Volume) Free() int64 { return v.Capacity - v.Used }
 
-// SplitPart is one fragment of a file deliberately divided across volumes to
-// use up a hole that nothing else fits into.
-//
-// Source and Size describe the whole file, not the fragment: the writer has to
-// know where to read from and how long the finished file is, and neither is
-// recoverable from Path when the plan was made against a snapshot.
-type SplitPart struct {
-	Path    string `json:"path"`
-	Source  string `json:"source,omitempty"`
-	Size    int64  `json:"size"`
-	ModTime int64  `json:"mtime"`
-	Offset  int64  `json:"offset"`
-	Length  int64  `json:"length"`
-	Part    int    `json:"part"`
-	OfParts int    `json:"of_parts"`
+func splitOf(f *scan.File, offset, length int64) Entry {
+	return Entry{Path: f.Path, Source: f.Real, ModTime: f.ModTime, FileSize: f.Size, Offset: offset, Size: length}
 }
 
-// splitOf builds a fragment descriptor carrying everything the writer needs.
-func splitOf(f *scan.File, offset, length int64) SplitPart {
-	return SplitPart{
-		Path: f.Path, Source: f.Real, Size: f.Size, ModTime: f.ModTime,
-		Offset: offset, Length: length,
-	}
-}
-
-// Format versions the plan file the writer consumes.
 const Format = "kura-plan/1"
 
-// Plan is the packer's output.
 type Plan struct {
 	Format     string `json:"_format"`
 	Generation int    `json:"generation"`
 	Created    string `json:"created"`
 
-	// Workdir, Archive and ID record which archive's state this plan was
-	// computed against. A plan is a delta, not a standalone description: its
-	// volume IDs, its generation and its deletion list only mean anything
-	// beside the catalog they were derived from, so a writer handed this plan
-	// from somewhere else can tell that it does not belong.
-	//
-	// All three are optional, so a plan written by an older build still loads.
-	// An absent field is a check that does not run, never a failed one.
-	Workdir string `json:"workdir,omitempty"` // absolute path to the archive's local state
-	Archive string `json:"archive,omitempty"` // empty for a workdir that has never been written to
-	ID      string `json:"id,omitempty"`      // this plan, distinct from every other
+	// These pair the plan with its catalog (DESIGN §10.2).
+	Archive string `json:"archive,omitempty"`
+	ID      string `json:"id,omitempty"`
 
 	Volumes []*Volume `json:"volumes"`
 
-	// Deleted is the paths that stopped existing in this generation.
-	//
-	// It has to travel in the plan file because the scan that found them does
-	// not survive into the writer, and because a deletion is a fact about this
-	// generation rather than about any one volume. Without it the writer has no
-	// way to record that anything went away, which is how deletions came to be
-	// detected, counted, reported and then discarded.
-	Deleted []string `json:"deleted,omitempty"`
+	// settled without writing a byte; the scan that found them does not reach the writer
+	Deleted   []string          `json:"deleted,omitempty"`
+	Reused    []*catalog.Record `json:"reused,omitempty"`    // content already on media
+	Refreshed []Refreshed       `json:"refreshed,omitempty"` // read identical, stat data moved
 
-	Summary  Summary  `json:"summary"`
-	Warnings []string `json:"warnings,omitempty"`
+	SavedBySplit int `json:"-"` // volumes compact dissolved, for the report
 }
 
-// PackOptions controls bin packing.
+type Refreshed struct {
+	Path string `json:"path"`
+	catalog.Stat
+}
+
 type PackOptions struct {
-	Capacity   int64 // raw capacity of a blank volume
-	Headroom   int64 // bytes held back on every volume
-	MaxBlanks  int   // -1 for unlimited
-	AllowSplit bool
-	SplitMin   int64 // smallest hole worth splitting a file into
-	NamePrefix string
-	StartIndex int
-
-	// Layout is how files become objects. Packing needs it because a drained
-	// file has to be re-costed in stored bytes, and because a plan has to say
-	// exactly what the writer will create.
-	Layout Layout
-
-	// MetadataReserve is room kept on every volume for the things the volume
-	// says about itself: its header, and the copies of the catalog that make it
-	// readable with no external database.
-	//
-	// It is separate from Headroom because it is not slack — it is space that
-	// will certainly be used. Without it a volume packed to its last byte has
-	// nowhere to put its own index, and an oversized file split to fill the
-	// remaining space guarantees that outcome every time.
-	MetadataReserve int64
+	Capacity        int64 // raw capacity of a blank volume
+	Headroom        int64 // bytes held back on every volume
+	AllowSplit      bool
+	SplitMin        int64 // smallest hole worth splitting a file into
+	NamePrefix      string
+	Taken           []string // IDs in service, skipped: numbering starts at 1 every run
+	MetadataReserve int64    // header and catalog copies: certain to be used, unlike Headroom
 }
 
-// DefaultMetadataReserve is the floor applied when a caller names none. It
-// covers a header and a small catalog; a real archive should pass an estimate
-// scaled to its own catalog, since that grows with the number of files.
-const DefaultMetadataReserve = 1 << 20
-
-// Pack places items onto volumes with First-Fit-Decreasing.
-//
-// FFD is used rather than filling in directory order because the difference is
-// the entire fill-efficiency question: walking the tree and stopping at the
-// first file that does not fit strands space proportional to the largest file,
-// while FFD over a size distribution with a long small-file tail almost always
-// finds something to top the volume off with.
-func Pack(items []Item, existing []*Volume, opt PackOptions) *Plan {
+// Pack is First-Fit-Decreasing: filling in directory order strands up to the
+// largest file per volume.
+func Pack(items []Item, opt PackOptions) (*Plan, error) {
 	p := &Plan{Format: Format}
-	p.Volumes = append(p.Volumes, existing...)
-
-	reserve := opt.MetadataReserve
-	if reserve <= 0 {
-		reserve = DefaultMetadataReserve
-	}
-	usable := opt.Capacity - opt.Headroom - reserve
+	usable := opt.Capacity - opt.Headroom - opt.MetadataReserve
 	if usable <= 0 {
-		p.Warnings = append(p.Warnings,
-			fmt.Sprintf("headroom and metadata reserve (%s) leave nothing of a %s volume",
-				FormatBytes(opt.Headroom+reserve), FormatBytes(opt.Capacity)))
-		return p
+		return nil, fmt.Errorf("headroom and metadata reserve (%s) leave nothing of a %s volume",
+			FormatBytes(opt.Headroom+opt.MetadataReserve), FormatBytes(opt.Capacity))
 	}
 
 	ordered := append([]Item(nil), items...)
@@ -193,50 +105,54 @@ func Pack(items []Item, existing []*Volume, opt PackOptions) *Plan {
 		return ordered[i].Name < ordered[j].Name
 	})
 
-	blanks := 0
-	next := opt.StartIndex
+	taken := make(map[string]bool, len(opt.Taken))
+	for _, id := range opt.Taken {
+		taken[id] = true
+	}
+	next := 1
 	newVolume := func() *Volume {
+		for taken[fmt.Sprintf("%s%03d", opt.NamePrefix, next)] {
+			next++
+		}
 		v := &Volume{
 			ID:       fmt.Sprintf("%s%03d", opt.NamePrefix, next),
 			Capacity: usable,
-			Reserved: opt.Headroom + reserve,
+			Reserved: opt.Headroom + opt.MetadataReserve,
 		}
 		next++
-		blanks++
 		p.Volumes = append(p.Volumes, v)
 		return v
 	}
-	exhausted := func() bool { return opt.MaxBlanks >= 0 && blanks >= opt.MaxBlanks }
 
+	var errs []error
 	for _, it := range ordered {
 		if place(p.Volumes, it) {
 			continue
 		}
-		if exhausted() {
-			p.Warnings = append(p.Warnings,
-				fmt.Sprintf("out of volumes with %s unplaced, starting at %s", FormatBytes(it.Size), it.Name))
-			break
-		}
 		if it.Size > usable {
-			// A single file larger than a whole volume; it has no choice but to
-			// span. Group never produces an oversized directory item.
-			if !opt.AllowSplit || len(it.Files) != 1 {
-				p.Warnings = append(p.Warnings,
-					fmt.Sprintf("%s is %s, larger than one volume; enable -allow-split to store it", it.Name, FormatBytes(it.Size)))
-				continue
+			switch { // only a file can span volumes, and framing lifts a group past -max-group
+			case len(it.Files) != 1:
+				errs = append(errs, fmt.Errorf("%s is %s, more than a volume's %s holds; lower -max-group",
+					it.Name, FormatBytes(it.Size), FormatBytes(usable)))
+			case !opt.AllowSplit:
+				errs = append(errs, fmt.Errorf("%s is %s, larger than one volume; enable -allow-split to store it",
+					it.Name, FormatBytes(it.Size)))
+			default:
+				spreadOversized(p, it.Files[0], opt.SplitMin, newVolume)
 			}
-			spreadOversized(p, it.Files[0], newVolume, exhausted)
 			continue
 		}
 		v := newVolume()
 		v.Items = append(v.Items, it)
 		v.Used += it.Size
 	}
-
-	if opt.AllowSplit {
-		p.Summary.VolumesSavedBySplit = compact(p, opt.SplitMin, opt.Layout)
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
 	}
-	return p
+	if opt.AllowSplit {
+		p.SavedBySplit = compact(p, opt.SplitMin)
+	}
+	return p, nil
 }
 
 func place(volumes []*Volume, it Item) bool {
@@ -250,25 +166,18 @@ func place(volumes []*Volume, it Item) bool {
 	return false
 }
 
-// spreadOversized lays a file that exceeds one volume across consecutive
-// volumes.
-//
-// Because items are placed largest-first, such a file is usually the very first
-// thing packed, so there may be no volume open yet.
-func spreadOversized(p *Plan, f *scan.File, newVolume func() *Volume, exhausted func() bool) {
+// worthCutting is false for an empty hole even at a zero splitMin, which would
+// take fragments of nothing forever.
+func worthCutting(free, splitMin int64) bool { return free > 0 && free >= splitMin }
+
+func spreadOversized(p *Plan, f *scan.File, splitMin int64, newVolume func() *Volume) {
 	var placed []*Volume
 	var offset int64
 	for offset < f.Size {
 		var v *Volume
-		if len(p.Volumes) > 0 {
-			v = p.Volumes[len(p.Volumes)-1]
-		}
-		if v == nil || v.Free() == 0 {
-			if exhausted() {
-				p.Warnings = append(p.Warnings,
-					fmt.Sprintf("out of volumes partway through %s", f.Path))
-				return
-			}
+		if i := slices.IndexFunc(p.Volumes, func(v *Volume) bool { return worthCutting(v.Free(), splitMin) }); i >= 0 {
+			v = p.Volumes[i]
+		} else {
 			v = newVolume()
 		}
 		n := min(v.Free(), f.Size-offset)
@@ -283,18 +192,15 @@ func spreadOversized(p *Plan, f *scan.File, newVolume func() *Volume, exhausted 
 	}
 }
 
-// compact tries to dissolve the last volume into the space left on earlier
-// ones, first by breaking up directory groups and then, if that is not enough,
-// by splitting individual files. Each successful pass removes one volume from
-// the run.
-func compact(p *Plan, splitMin int64, lay Layout) int {
+// compact returns how many trailing volumes it dissolved into the others' free space.
+func compact(p *Plan, splitMin int64) int {
 	saved := 0
 	for len(p.Volumes) > 1 {
 		last := p.Volumes[len(p.Volumes)-1]
-		if last.Existing || len(last.Splits) > 0 {
+		if len(last.Splits) > 0 {
 			break
 		}
-		if !drain(last, p.Volumes[:len(p.Volumes)-1], splitMin, lay) {
+		if !drain(last, p.Volumes[:len(p.Volumes)-1], splitMin) {
 			break
 		}
 		p.Volumes = p.Volumes[:len(p.Volumes)-1]
@@ -303,51 +209,37 @@ func compact(p *Plan, splitMin int64, lay Layout) int {
 	return saved
 }
 
-// move is one whole file relocated during a drain.
 type move struct {
 	volume int
-	file   *scan.File
+	item   Item
 }
 
-// frag is one fragment of a file that had to be split during a drain.
 type frag struct {
 	volume int
 	offset int64
 	length int64
 }
 
-// fragmented pairs a file with the fragments it was cut into.
 type fragmented struct {
 	file  *scan.File
 	frags []frag
 }
 
-// drain attempts to move every file off src onto dst. The whole move is
-// simulated against a scratch copy of the free space and only committed once it
-// fully succeeds, so a failed attempt leaves the plan untouched.
-func drain(src *Volume, dst []*Volume, splitMin int64, lay Layout) bool {
-	var files []*scan.File
+// drain moves all of src onto dst, or nothing. A container moves whole: split,
+// its members would be costed short of their framing and multiply the objects.
+func drain(src *Volume, dst []*Volume, splitMin int64) bool {
+	var units []Item
 	for _, it := range src.Items {
-		files = append(files, it.Files...)
-	}
-	if len(files) == 0 {
-		return true
-	}
-	sort.Slice(files, func(i, j int) bool {
-		if files[i].Size != files[j].Size {
-			return files[i].Size > files[j].Size
+		for _, f := range it.Loose {
+			units = append(units, Item{Name: f.Path, Size: f.Size, Count: 1,
+				Files: []*scan.File{f}, Loose: []*scan.File{f}})
 		}
-		return files[i].Path < files[j].Path
-	})
-
-	// A file moved out of its item is re-costed: on its own it becomes an item
-	// of one, with its own container framing if it is small enough to be
-	// bundled. Costing it at its source size would let a drain claim space it
-	// does not have.
-	stored := make(map[*scan.File]int64, len(files))
-	for _, f := range files {
-		stored[f] = lay.storedSize(f)
+		for _, c := range it.Containers {
+			units = append(units, Item{Name: it.Name, Size: c.Size, Count: len(c.Files), Dir: it.Dir,
+				Files: c.Files, Containers: []Container{c}})
+		}
 	}
+	sort.SliceStable(units, func(i, j int) bool { return units[i].Size > units[j].Size })
 
 	free := make([]int64, len(dst))
 	var total int64
@@ -359,39 +251,27 @@ func drain(src *Volume, dst []*Volume, splitMin int64, lay Layout) bool {
 		return false
 	}
 
-	// Pass one: place whole files wherever they fit outright.
 	var moves []move
 	var leftovers []*scan.File
-	for _, f := range files {
-		placed := false
-		for i := range dst {
-			if free[i] >= stored[f] {
-				free[i] -= stored[f]
-				moves = append(moves, move{volume: i, file: f})
-				placed = true
-				break
-			}
-		}
-		if !placed {
-			leftovers = append(leftovers, f)
+	for _, u := range units {
+		i := slices.IndexFunc(free, func(n int64) bool { return n >= u.Size })
+		switch {
+		case i >= 0:
+			free[i] -= u.Size
+			moves = append(moves, move{volume: i, item: u})
+		case len(u.Containers) > 0:
+			return false
+		default:
+			leftovers = append(leftovers, u.Loose[0])
 		}
 	}
 
-	// Pass two: cut whatever is left into the remaining holes. A hole smaller
-	// than splitMin is left alone; chasing the last few gigabytes is not worth
-	// making a file span one more volume.
 	var cuts []fragmented
 	for _, f := range leftovers {
 		var frags []frag
 		var offset int64
 		for offset < f.Size {
-			idx := -1
-			for i := range dst {
-				if free[i] >= splitMin {
-					idx = i
-					break
-				}
-			}
+			idx := slices.IndexFunc(free, func(n int64) bool { return worthCutting(n, splitMin) })
 			if idx < 0 {
 				return false
 			}
@@ -404,8 +284,7 @@ func drain(src *Volume, dst []*Volume, splitMin int64, lay Layout) bool {
 	}
 
 	for _, m := range moves {
-		v := dst[m.volume]
-		v.Items = append(v.Items, lay.makeItem(m.file.Path, []*scan.File{m.file}, false))
+		dst[m.volume].Items = append(dst[m.volume].Items, m.item)
 	}
 	for _, c := range cuts {
 		for i, fr := range c.frags {
@@ -418,4 +297,95 @@ func drain(src *Volume, dst []*Volume, splitMin int64, lay Layout) bool {
 		v.Used = v.Capacity - free[i]
 	}
 	return true
+}
+
+// FormatBytes uses decimal units, the way media capacities are quoted.
+func FormatBytes(n int64) string {
+	const unit = 1000
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit && exp < 4; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.2f %cB", float64(n)/float64(div), "kMGTP"[exp])
+}
+
+func (p *Plan) Finalize(d *scan.Delta) {
+	p.Deleted = make([]string, 0, len(d.Deleted))
+	for _, rec := range d.Deleted {
+		p.Deleted = append(p.Deleted, rec.Path)
+	}
+	p.Reused = make([]*catalog.Record, 0, len(d.Reused))
+	for _, r := range d.Reused {
+		p.Reused = append(p.Reused, reuseRecord(r, p.Generation))
+	}
+	p.Refreshed = make([]Refreshed, 0, len(d.Refreshed))
+	for _, f := range d.Refreshed {
+		p.Refreshed = append(p.Refreshed, Refreshed{Path: f.Path, Stat: statOf(f)})
+	}
+	for _, v := range p.Volumes {
+		v.buildEntries()
+	}
+}
+
+// Unplaced is every file the volumes do not carry in full. It reads Entries,
+// all a writer sees, so it catches a file however grouping or packing dropped it.
+func (p *Plan) Unplaced(files []*scan.File) []*scan.File {
+	carried := make(map[string]int64)
+	for _, v := range p.Volumes {
+		for _, e := range v.Entries {
+			carried[e.Path] += e.Size
+		}
+	}
+	var out []*scan.File
+	for _, f := range files {
+		if n, ok := carried[f.Path]; !ok || n != f.Size {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func (v *Volume) buildEntries() {
+	for _, it := range v.Items {
+		for _, f := range it.Loose {
+			v.Entries = append(v.Entries, entryOf(f, ""))
+		}
+		for _, c := range it.Containers {
+			for _, f := range c.Files {
+				v.Entries = append(v.Entries, entryOf(f, c.Name))
+			}
+		}
+	}
+	v.Entries = append(v.Entries, v.Splits...)
+	sort.Slice(v.Entries, func(i, j int) bool { // path order keeps an LTFS copy sequential
+		if v.Entries[i].Path != v.Entries[j].Path {
+			return v.Entries[i].Path < v.Entries[j].Path
+		}
+		return v.Entries[i].Offset < v.Entries[j].Offset
+	})
+}
+
+func reuseRecord(r scan.Reuse, gen int) *catalog.Record {
+	rec := *r.From
+	rec.Path = r.To.Path
+	rec.Gen = gen
+	rec.DeletedGen = 0 // the matched version may be long tombstoned: re-added content is what reuse is for
+	rec.SetStat(statOf(r.To))
+	rec.Parts = append([]catalog.Part(nil), r.From.Parts...)
+	return &rec
+}
+
+func statOf(f *scan.File) catalog.Stat {
+	return catalog.Stat{ModTime: f.ModTime, CTime: f.CTime, Inode: f.Ino, Mode: uint32(f.Mode.Perm())}
+}
+
+func entryOf(f *scan.File, container string) Entry {
+	return Entry{
+		Path: f.Path, Source: f.Real, Size: f.Size, ModTime: f.ModTime,
+		Container: container,
+	}
 }

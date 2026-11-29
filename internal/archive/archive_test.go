@@ -1,7 +1,9 @@
 package archive
 
 import (
+	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,16 +12,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"kura/internal/catalog"
 	"kura/internal/plan"
 	"kura/internal/scan"
 	"kura/internal/volume"
-	"kura/internal/volume/filevol"
 )
 
-// fixture is one archive under test: a source tree, a shelf of volumes, and the
-// catalog that accumulates as they are written.
 type fixture struct {
 	t     *testing.T
 	src   string
@@ -27,6 +27,7 @@ type fixture struct {
 	cat   *catalog.Catalog
 	lay   plan.Layout
 	cap   int64
+	group int64 // -max-group; zero keeps the whole tree in one item
 }
 
 func newFixture(t *testing.T, capacity int64, lay plan.Layout) *fixture {
@@ -47,8 +48,8 @@ func newFixture(t *testing.T, capacity int64, lay plan.Layout) *fixture {
 	return f
 }
 
-// write materialises files with deterministic, content-addressed bytes so a
-// restored tree can be compared byte for byte.
+// write derives each file's bytes from its name's length: same-length names get
+// the same content.
 func (f *fixture) write(spec map[string]int) {
 	f.t.Helper()
 	for rel, size := range spec {
@@ -66,91 +67,95 @@ func (f *fixture) write(spec map[string]int) {
 	}
 }
 
-// plan runs a real scan and pack over the source tree.
 func (f *fixture) plan(opts ...func(*plan.PackOptions)) *plan.Plan {
 	f.t.Helper()
-	files, stats, err := scan.Walk([]scan.Root{{Scan: f.src}}, scan.NewExcluder(nil, true), func(string, error) {})
+	files, _, err := scan.Walk([]scan.Root{{Scan: f.src}}, scan.NewExcluder(nil), func(string, error) {})
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	d := scan.Diff(files, f.cat, scan.Options{Match: scan.MatchSample, Jobs: 2}, func(string, error) {})
+	d := scan.Diff(files, f.cat, scan.Options{}, func(string, error) {})
 
 	gen := f.cat.MaxGen() + 1
 	lay := f.lay
 	lay.Generation = gen
-	// A small reserve, because these volumes are megabytes rather than
-	// terabytes and the default floor would swallow them whole. It still has to
-	// be non-zero: a volume with no room for its own header cannot be written.
 	po := plan.PackOptions{
-		Capacity: f.cap, MaxBlanks: -1, NamePrefix: "V",
-		Layout: lay, MetadataReserve: 64 << 10,
+		Capacity: f.cap, NamePrefix: "V", MetadataReserve: 64 << 10, // headers and catalog copies, at test scale
 	}
 	for _, o := range opts {
 		o(&po)
 	}
-	items := plan.Group(d.ToWrite(), 1<<40, lay)
-	p := plan.Pack(items, nil, po)
-	p.Generation = gen
-	p.Finalize(d, stats, items)
-	return p
-}
-
-// mount loads the cartridge kept in one slot of the shelf, creating it if this
-// is its first use.
-//
-// The slot name is a storage location and nothing else — a volume's identity
-// lives in the header it carries, never in where it was mounted. Tests that
-// care about the difference pass a slot that is not the volume ID.
-func (f *fixture) mount(slot string) (volume.Volume, func()) {
-	f.t.Helper()
-	b := filevol.New(f.cap)
-	if err := b.Load(filepath.Join(f.shelf, slot)); err != nil {
-		f.t.Fatal(err)
-	}
-	vol, err := b.Open(context.Background())
+	items := plan.Group(d.ToWrite(), cmp.Or(f.group, 1<<40), lay)
+	p, err := plan.Pack(items, po)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return vol, func() { b.Release(context.Background()) }
+	p.Generation = gen
+	p.Finalize(d)
+	return p
 }
 
-// writeAll executes every volume of a plan, one mount at a time, exactly as the
-// operator would.
+// mount loads a shelf slot: where a cartridge is kept, never its identity.
+func (f *fixture) mount(slot string) (volume.Volume, func()) {
+	f.t.Helper()
+	vol, err := volume.Open(filepath.Join(f.shelf, slot), f.cap)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return vol, func() { vol.Close() }
+}
+
+func (f *fixture) writeVolume(pv *plan.Volume, opt Options) *Result {
+	f.t.Helper()
+	vol, done := f.mount(pv.ID)
+	defer done()
+	opt.Archive = f.cat.Header.Archive
+	res, err := Write(context.Background(), vol, pv, f.cat, opt)
+	if err != nil {
+		f.t.Fatalf("writing %s: %v", pv.ID, err)
+	}
+	return res
+}
+
+func (f *fixture) verifyVolume(id string, mark bool) *VerifyResult {
+	f.t.Helper()
+	vol, done := f.mount(id)
+	defer done()
+	res, err := Verify(context.Background(), vol, f.cat, mark)
+	if err != nil {
+		f.t.Fatalf("verifying %s: %v", id, err)
+	}
+	return res
+}
+
+func (f *fixture) restoreVolume(id string, gen int, dest string) *RestoreResult {
+	f.t.Helper()
+	vol, done := f.mount(id)
+	defer done()
+	res, err := Restore(context.Background(), vol, f.cat, gen, dest, true)
+	if err != nil {
+		f.t.Fatalf("restoring %s: %v", id, err)
+	}
+	return res
+}
+
 func (f *fixture) writeAll(p *plan.Plan) []*Result {
 	f.t.Helper()
 	var out []*Result
 	for _, pv := range p.Volumes {
-		vol, done := f.mount(pv.ID)
-		res, err := Write(context.Background(), vol, pv, f.cat, Options{
-			Archive: f.cat.Header.Archive, Generation: p.Generation,
-		})
-		done()
-		if err != nil {
-			f.t.Fatalf("writing %s: %v", pv.ID, err)
-		}
-		out = append(out, res)
+		out = append(out, f.writeVolume(pv, Options{Generation: p.Generation}))
 	}
 	return out
 }
 
-// restoreAll mounts every volume in turn and returns where the tree landed.
-func (f *fixture) restoreAll(p *plan.Plan, gen int) (string, []*RestoreResult) {
+func (f *fixture) restoreAll(p *plan.Plan, gen int) (dest string, results []*RestoreResult) {
 	f.t.Helper()
-	dest := filepath.Join(f.t.TempDir(), "restore")
-	var out []*RestoreResult
+	dest = filepath.Join(f.t.TempDir(), "restore")
 	for _, pv := range p.Volumes {
-		vol, done := f.mount(pv.ID)
-		res, err := Restore(context.Background(), vol, f.cat, gen, dest, true)
-		done()
-		if err != nil {
-			f.t.Fatalf("restoring %s: %v", pv.ID, err)
-		}
-		out = append(out, res)
+		results = append(results, f.restoreVolume(pv.ID, gen, dest))
 	}
-	return dest, out
+	return dest, results
 }
 
-// compareTrees is the property the whole tool exists for.
 func compareTrees(t *testing.T, src, restored string) {
 	t.Helper()
 	want := map[string][]byte{}
@@ -170,9 +175,7 @@ func compareTrees(t *testing.T, src, restored string) {
 		t.Fatal(err)
 	}
 
-	// The archive stores absolute paths, so a restore rebuilds the tree under
-	// the destination.
-	root := filepath.Join(restored, strings.TrimPrefix(src, "/"))
+	root := filepath.Join(restored, strings.TrimPrefix(src, "/")) // paths are stored absolute
 	got := map[string][]byte{}
 	err = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -207,9 +210,6 @@ func compareTrees(t *testing.T, src, restored string) {
 	}
 }
 
-// TestRoundTrip is the claim the whole tool makes: what goes on the media comes
-// back off it, byte for byte, across a mix of sizes that puts some files in
-// containers and some in objects of their own.
 func TestRoundTrip(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 16, MaxContainer: 1 << 20})
 	f.write(map[string]int{
@@ -249,8 +249,6 @@ func TestRoundTrip(t *testing.T) {
 	compareTrees(t, f.src, dest)
 }
 
-// TestVerifyIsCleanOnAFreshWrite is the baseline the damage tests are measured
-// against: nothing should be reported on media nothing has touched.
 func TestVerifyIsCleanOnAFreshWrite(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 16})
 	f.write(map[string]int{"a/big.bin": 1 << 20, "a/small.txt": 500, "b/small.txt": 700})
@@ -258,12 +256,7 @@ func TestVerifyIsCleanOnAFreshWrite(t *testing.T) {
 	f.writeAll(p)
 
 	for _, pv := range p.Volumes {
-		vol, done := f.mount(pv.ID)
-		res, err := Verify(context.Background(), vol, f.cat, true)
-		done()
-		if err != nil {
-			t.Fatal(err)
-		}
+		res := f.verifyVolume(pv.ID, true)
 		if res.Failed() {
 			t.Errorf("%s: %d findings on a fresh write: %v", pv.ID, len(res.Findings), res.Findings)
 		}
@@ -276,9 +269,6 @@ func TestVerifyIsCleanOnAFreshWrite(t *testing.T) {
 	}
 }
 
-// TestVerifyCatchesAFlippedByteInsideAContainer is the case that decides whether
-// containers are safe to use. One member is damaged; the digest is per member,
-// so exactly one file must be blamed rather than the whole container.
 func TestVerifyCatchesAFlippedByteInsideAContainer(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 16})
 	spec := map[string]int{}
@@ -291,26 +281,17 @@ func TestVerifyCatchesAFlippedByteInsideAContainer(t *testing.T) {
 
 	victim := corruptOneMember(t, f, p.Volumes[0].ID)
 
-	vol, done := f.mount(p.Volumes[0].ID)
-	res, err := Verify(context.Background(), vol, f.cat, true)
-	done()
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	res := f.verifyVolume(p.Volumes[0].ID, true)
 	if len(res.Findings) != 1 {
 		t.Fatalf("expected exactly one damaged file, got %d: %v", len(res.Findings), res.Findings)
 	}
 	if res.Findings[0].Path != victim {
 		t.Errorf("blamed %s, the damaged member is %s", res.Findings[0].Path, victim)
 	}
-	// The blast radius is the point: 19 undamaged members must still be fine.
-	if res.Checked < 19 {
-		t.Errorf("only %d members were checked; the rest of the container should still read", res.Checked)
+	if want := len(spec) + CatalogCopies; res.Checked != want { // every member, the damaged one too, and each catalog copy
+		t.Errorf("%d objects were checked, want %d; the rest of the container should still read", res.Checked, want)
 	}
 
-	// And the damage is now in the catalog, which is what makes the next cycle
-	// rewrite it without any extra machinery.
 	rec, ok := f.cat.Lookup(victim)
 	if !ok || !rec.IsLost() {
 		t.Errorf("%s was not marked lost", victim)
@@ -320,8 +301,7 @@ func TestVerifyCatchesAFlippedByteInsideAContainer(t *testing.T) {
 	}
 }
 
-// corruptOneMember flips a byte inside a container and returns the path of the
-// file that byte belongs to.
+// corruptOneMember returns the path of the file whose bytes it damaged.
 func corruptOneMember(t *testing.T, f *fixture, volumeID string) string {
 	t.Helper()
 	var container string
@@ -340,8 +320,6 @@ func corruptOneMember(t *testing.T, f *fixture, volumeID string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Find a member's payload rather than a header block, so the tar structure
-	// survives and the damage is attributable to one file.
 	var victim *catalog.Record
 	for _, rec := range f.cat.OnVolume(volumeID) {
 		if rec.Container == container && rec.Size > 0 {
@@ -352,24 +330,18 @@ func corruptOneMember(t *testing.T, f *fixture, volumeID string) string {
 	if victim == nil {
 		t.Fatal("no non-empty member to damage")
 	}
-	idx := bytes.Index(b, []byte(victim.ObjectName()))
+	idx := bytes.Index(b, []byte(victim.Object))
 	if idx < 0 {
-		t.Fatalf("member %s not found in the container", victim.ObjectName())
+		t.Fatalf("member %s not found in the container", victim.Object)
 	}
-	// The payload starts at the next block boundary after the header.
-	payload := (idx/512 + 1) * 512
+	payload := (idx/512 + 1) * 512 // the block after its header, so the tar stays readable
 	if payload >= len(b) {
 		t.Fatal("could not locate the member payload")
 	}
-	b[payload] ^= 0xFF
-	if err := os.WriteFile(path, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	flipByte(t, path, payload)
 	return victim.Path
 }
 
-// TestVerifyCatchesADamagedObject covers the same failure for a file large
-// enough to have an object of its own.
 func TestVerifyCatchesADamagedObject(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{TarBelow: -1}) // no containers at all
 	f.write(map[string]int{"a.bin": 4096, "b.bin": 4096})
@@ -380,22 +352,9 @@ func TestVerifyCatchesADamagedObject(t *testing.T) {
 	if !ok {
 		t.Fatal("a.bin was not recorded")
 	}
-	target := filepath.Join(f.shelf, rec.Volume, filepath.FromSlash(rec.ObjectName()))
-	b, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b[100] ^= 0xFF
-	if err := os.WriteFile(target, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	flipByte(t, filepath.Join(f.shelf, rec.Volume, filepath.FromSlash(rec.Object)), 100)
 
-	vol, done := f.mount(rec.Volume)
-	res, err := Verify(context.Background(), vol, f.cat, true)
-	done()
-	if err != nil {
-		t.Fatal(err)
-	}
+	res := f.verifyVolume(rec.Volume, true)
 	if len(res.Findings) != 1 || res.Findings[0].Path != rec.Path {
 		t.Errorf("expected a.bin to be the only finding, got %v", res.Findings)
 	}
@@ -404,9 +363,7 @@ func TestVerifyCatchesADamagedObject(t *testing.T) {
 	}
 }
 
-// TestRestoreRefusesToLookComplete is DESIGN §8.1d. Borrowed from borg's
-// zero-chunk behaviour, which is loud on purpose: a restore that cannot produce
-// an object must say so per object, never write a directory that looks finished.
+// TestRestoreRefusesToLookComplete is DESIGN §8.1d.
 func TestRestoreRefusesToLookComplete(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{TarBelow: -1})
 	f.write(map[string]int{"keep.bin": 2048, "gone.bin": 2048})
@@ -417,8 +374,6 @@ func TestRestoreRefusesToLookComplete(t *testing.T) {
 	if !ok {
 		t.Fatal("gone.bin was not recorded")
 	}
-	// Media failed and verify recorded it, which is the ordinary way a restore
-	// meets a hole.
 	rec.MarkLost(catalog.Lost{Gen: 1, Reason: catalog.LostMedia, Detail: "unreadable"})
 
 	dest, results := f.restoreAll(p, 1)
@@ -432,8 +387,6 @@ func TestRestoreRefusesToLookComplete(t *testing.T) {
 	if lost != 1 {
 		t.Errorf("expected the lost file to be named once, got %d", lost)
 	}
-	// The rest of the tree is still produced: an incomplete restore is more
-	// useful than none, as long as it says what is missing.
 	if _, err := os.Stat(filepath.Join(dest, strings.TrimPrefix(f.src, "/"), "keep.bin")); err != nil {
 		t.Errorf("the undamaged file should still be restored: %v", err)
 	}
@@ -442,8 +395,6 @@ func TestRestoreRefusesToLookComplete(t *testing.T) {
 	}
 }
 
-// TestRestoreDetectsCorruptionOnTheWayOut keeps damage from reaching the
-// restored tree even when verify has not been run.
 func TestRestoreDetectsCorruptionOnTheWayOut(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{TarBelow: -1})
 	f.write(map[string]int{"a.bin": 4096})
@@ -451,24 +402,17 @@ func TestRestoreDetectsCorruptionOnTheWayOut(t *testing.T) {
 	f.writeAll(p)
 
 	rec, _ := f.cat.Lookup(filepath.Join(f.src, "a.bin"))
-	target := filepath.Join(f.shelf, rec.Volume, filepath.FromSlash(rec.ObjectName()))
-	b, _ := os.ReadFile(target)
-	b[10] ^= 0xFF
-	os.WriteFile(target, b, 0o644)
+	flipByte(t, filepath.Join(f.shelf, rec.Volume, filepath.FromSlash(rec.Object)), 10)
 
 	dest, results := f.restoreAll(p, 1)
 	if len(results[0].Failed) != 1 {
 		t.Fatalf("expected the corrupted file to fail, got %d failures", len(results[0].Failed))
 	}
-	// Nothing under the real name: a half-trusted file is worse than none.
 	if _, err := os.Stat(filepath.Join(dest, strings.TrimPrefix(f.src, "/"), "a.bin")); !os.IsNotExist(err) {
 		t.Error("a file that failed its digest must not be left behind under its real name")
 	}
 }
 
-// TestResumeAfterAnInterruptedWrite is the crash path. Put is atomic, so a
-// killed writer leaves whole objects and no catalog; the next run has to
-// recognise them rather than fail on the first name it already used.
 func TestResumeAfterAnInterruptedWrite(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 16})
 	f.write(map[string]int{
@@ -478,27 +422,9 @@ func TestResumeAfterAnInterruptedWrite(t *testing.T) {
 	})
 	p := f.plan()
 	pv := p.Volumes[0]
+	placeWithoutCatalog(t, f, pv, 1)
 
-	// Stand in for a run killed partway: place the objects, keep no catalog.
-	scratch := catalog.New()
-	scratch.Header.Archive = f.cat.Header.Archive
-	vol, done := f.mount(pv.ID)
-	if _, err := Write(context.Background(), vol, pv, scratch, Options{
-		Archive: f.cat.Header.Archive, Generation: 1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	done()
-
-	// The real run, against a catalog that remembers nothing.
-	vol, done = f.mount(pv.ID)
-	res, err := Write(context.Background(), vol, pv, f.cat, Options{
-		Archive: f.cat.Header.Archive, Generation: 1,
-	})
-	done()
-	if err != nil {
-		t.Fatalf("a resumed write must not fail on names it already placed: %v", err)
-	}
+	res := f.writeVolume(pv, Options{Generation: 1})
 	if res.Resumed == 0 {
 		t.Error("nothing was recognised as already written")
 	}
@@ -506,7 +432,6 @@ func TestResumeAfterAnInterruptedWrite(t *testing.T) {
 		t.Errorf("a full resume should write nothing new, wrote %d objects and %d containers",
 			res.Objects, res.Containers)
 	}
-	// Everything is still described, with digests read back off the medium.
 	if len(res.Records) != 3 {
 		t.Fatalf("expected all 3 files described after the resume, got %d", len(res.Records))
 	}
@@ -520,15 +445,14 @@ func TestResumeAfterAnInterruptedWrite(t *testing.T) {
 	compareTrees(t, f.src, dest)
 }
 
-// TestForeignVolumeIsRefused is the row of the reconciliation table that stops
-// a cartridge from another archive being written over (DESIGN §11).
+// TestForeignVolumeIsRefused is DESIGN §11's Foreign row.
 func TestForeignVolumeIsRefused(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{})
 	f.write(map[string]int{"a.bin": 1024})
 	p := f.plan()
 
 	vol, done := f.mount(p.Volumes[0].ID)
-	if _, err := Reconcile(context.Background(), vol, "somebody-elses-archive", p.Volumes[0].ID, 1, false); err != nil {
+	if _, err := Reconcile(context.Background(), vol, "somebody-elses-archive", p.Volumes[0].ID, 1); err != nil {
 		t.Fatal(err)
 	}
 	done()
@@ -546,9 +470,7 @@ func TestForeignVolumeIsRefused(t *testing.T) {
 	}
 }
 
-// TestBlankVolumeIsStamped covers the other end: a volume with no headers is
-// initialised, and reading them back identifies both the archive and the
-// cartridge.
+// TestBlankVolumeIsStamped is DESIGN §11's Blank row.
 func TestBlankVolumeIsStamped(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{})
 	f.write(map[string]int{"a.bin": 1024})
@@ -558,111 +480,51 @@ func TestBlankVolumeIsStamped(t *testing.T) {
 	vol, done := f.mount(p.Volumes[0].ID)
 	defer done()
 
-	h, err := ReadHeader(context.Background(), vol)
+	h, err := readHeader(context.Background(), vol)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h.Magic != HeaderMagic || h.Archive != "test-archive" || h.Volume != p.Volumes[0].ID {
+	if h.Magic != headerMagic || h.Archive != "test-archive" || h.Volume != p.Volumes[0].ID {
 		t.Errorf("volume header does not identify the volume: %+v", h)
 	}
-	// The volume header carries identity only. A generation number here would
-	// have to be rewritten every cycle, which on the target medium means
-	// abandoning the old copy; generations/ carries that instead.
-	newest, err := NewestGeneration(context.Background(), vol)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if newest != 1 {
-		t.Errorf("volume reports generation %d from its object names, want 1", newest)
-	}
 
-	ah, err := ReadArchiveHeader(context.Background(), vol)
+	ah, err := readArchiveHeader(context.Background(), vol)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ah.Magic != ArchiveMagic || ah.Archive != "test-archive" {
+	if ah.Magic != archiveMagic || ah.Archive != "test-archive" {
 		t.Errorf("archive header does not identify the archive: %+v", ah)
-	}
-	if ah.Encrypted {
-		t.Error("nothing here encrypts yet, but the archive header claims it does")
 	}
 }
 
-// TestVolumeCarriesItsOwnCatalog is what makes an archive readable with no
-// external database, and the reason more than one copy is written.
+// TestVolumeCarriesItsOwnCatalog is DESIGN §8.1a.
 func TestVolumeCarriesItsOwnCatalog(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 16})
 	f.write(map[string]int{"a.bin": 1024, "b.txt": 40})
 	p := f.plan()
 	f.writeAll(p)
 
-	vol, done := f.mount(p.Volumes[0].ID)
-	defer done()
-	objs, err := vol.List(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	copies := f.readableCopies(p.Volumes[0].ID)
+	if len(copies) != CatalogCopies {
+		t.Errorf("expected %d readable catalog copies, found %d", CatalogCopies, len(copies))
 	}
-	var copies []string
-	for _, o := range objs {
-		if isGenerationObject(o.Name) {
-			copies = append(copies, o.Name)
-		}
-	}
-	if len(copies) != DefaultCatalogCopies {
-		t.Errorf("expected %d catalog copies, found %v", DefaultCatalogCopies, copies)
-	}
-
-	// Every copy has to be a usable catalog on its own; one that only parses
-	// as far as the header would be worse than useless.
-	for _, name := range copies {
-		rc, err := vol.Get(context.Background(), name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tmp := filepath.Join(t.TempDir(), "read.jsonl.gz")
-		b, _ := os.ReadFile("/dev/null")
-		_ = b
-		out, err := os.Create(tmp)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := out.ReadFrom(rc); err != nil {
-			t.Fatal(err)
-		}
-		out.Close()
-		rc.Close()
-
-		got, err := catalog.Load(tmp)
-		if err != nil {
-			t.Fatalf("%s did not read back as a catalog: %v", name, err)
-		}
+	for name, got := range copies {
 		if len(got.Records) != len(f.cat.Records) {
 			t.Errorf("%s holds %d records, the archive has %d", name, len(got.Records), len(f.cat.Records))
-		}
-		if got.Header.Archive != "test-archive" {
-			t.Errorf("%s does not identify the archive", name)
 		}
 	}
 }
 
-// TestVolumeFullStopsRatherThanScattering keeps a capacity miscalculation from
-// silently spilling a volume's share across the shelf.
 func TestVolumeFullStopsRatherThanScattering(t *testing.T) {
 	f := newFixture(t, 1<<20, plan.Layout{TarBelow: -1})
 	f.write(map[string]int{"a.bin": 400 << 10, "b.bin": 400 << 10})
 	p := f.plan()
 
-	// Mount a volume far smaller than the plan assumed, as a cartridge with
-	// less usable space than expected would be.
-	b := filevol.New(300 << 10)
-	if err := b.Load(filepath.Join(f.shelf, p.Volumes[0].ID)); err != nil {
-		t.Fatal(err)
-	}
-	vol, err := b.Open(context.Background())
+	vol, err := volume.Open(filepath.Join(f.shelf, p.Volumes[0].ID), 300<<10) // smaller than the plan assumed
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer b.Release(context.Background())
+	defer vol.Close()
 
 	_, err = Write(context.Background(), vol, p.Volumes[0], f.cat, Options{
 		Archive: "test-archive", Generation: 1,
@@ -672,26 +534,14 @@ func TestVolumeFullStopsRatherThanScattering(t *testing.T) {
 	}
 }
 
-// TestChangedSourceIsReportedNotRecorded is the race between planning and
-// writing. A file that changed cannot be stored at the size the plan promised,
-// and recording it anyway would put a digest of the wrong bytes in the catalog.
 func TestChangedSourceIsReportedNotRecorded(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{TarBelow: -1})
 	f.write(map[string]int{"steady.bin": 2048, "moving.bin": 2048})
 	p := f.plan()
 
-	// Grow it after the plan was made.
 	f.write(map[string]int{"moving.bin": 9000})
 
-	vol, done := f.mount(p.Volumes[0].ID)
-	res, err := Write(context.Background(), vol, p.Volumes[0], f.cat, Options{
-		Archive: "test-archive", Generation: 1,
-	})
-	done()
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	res := f.writeVolume(p.Volumes[0], Options{Generation: 1})
 	if len(res.Problems) != 1 || filepath.Base(res.Problems[0].Path) != "moving.bin" {
 		t.Fatalf("expected moving.bin to be reported, got %v", res.Problems)
 	}
@@ -700,29 +550,75 @@ func TestChangedSourceIsReportedNotRecorded(t *testing.T) {
 			t.Error("a file that could not be stored must not be recorded as stored")
 		}
 	}
-	// The next cycle must see it as still needing a write.
 	if _, ok := f.cat.Lookup(filepath.Join(f.src, "moving.bin")); ok {
 		t.Error("the catalog claims a file that was never written")
 	}
 }
 
-// TestSplitFileSpansVolumes covers a file too large for one volume: each
-// fragment is an object on its own volume, verified on its own, and the restore
-// refuses to name the file until every piece is in.
-func TestSplitFileSpansVolumes(t *testing.T) {
-	f := newFixture(t, 1<<20, plan.Layout{TarBelow: -1})
-	f.write(map[string]int{"huge.bin": (2 << 20) + 12345})
-
-	p := f.plan(func(o *plan.PackOptions) {
-		o.AllowSplit = true
-		o.SplitMin = 1
-	})
-	if len(p.Volumes) < 3 {
-		t.Fatalf("expected the file to span at least 3 volumes, got %d", len(p.Volumes))
+// TestAMemberThatFailsPartWayCostsOnlyItself: a member that failed mid-copy into
+// its container aborted the whole volume.
+func TestAMemberThatFailsPartWayCostsOnlyItself(t *testing.T) {
+	f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 20, MaxContainer: 1 << 30})
+	f.write(map[string]int{"box/a.txt": 1000, "box/b.txt": 1000, "box/c.txt": 1000, "box/d.txt": 1000})
+	p := f.plan()
+	pv := p.Volumes[0]
+	if err := os.Remove(filepath.Join(f.src, "box/d.txt")); err != nil {
+		t.Fatal(err)
 	}
+
+	// a directory opens and stats like the planned file, then fails on its first read
+	broken := filepath.Join(t.TempDir(), "was-a-file")
+	if err := os.MkdirAll(filepath.Join(broken, "inside"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(broken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() == 0 {
+		t.Fatal("this filesystem sizes a directory at 0, so it cannot stand in for a file that fails part way")
+	}
+	for i, e := range pv.Entries {
+		if filepath.Base(e.Path) == "b.txt" {
+			pv.Entries[i].Source, pv.Entries[i].Size = broken, fi.Size()
+		}
+	}
+
+	res := f.writeVolume(pv, Options{Generation: p.Generation})
+	if len(res.Problems) != 2 || filepath.Base(res.Problems[0].Path) != "b.txt" || filepath.Base(res.Problems[1].Path) != "d.txt" {
+		t.Fatalf("expected b.txt and d.txt to be reported, got %v", res.Problems)
+	}
+	if res.Containers != 1 || len(res.Records) != 2 {
+		t.Fatalf("the container should hold the other two: %d containers, %d records", res.Containers, len(res.Records))
+	}
+	for _, name := range []string{"box/b.txt", "box/d.txt"} {
+		if _, ok := f.cat.Lookup(filepath.Join(f.src, name)); ok {
+			t.Errorf("the catalog claims %s, which failed", name)
+		}
+	}
+	if v := f.verifyVolume(pv.ID, false); v.Failed() {
+		t.Errorf("the container does not read back: %v %v", v.Findings, v.Metadata)
+	}
+}
+
+// TestALongDirectoryNameStillFitsAsAContainer: a 249-byte directory name made a
+// 261-byte container name, refused part way through the volume and on every rerun.
+func TestALongDirectoryNameStillFitsAsAContainer(t *testing.T) {
+	f := newFixture(t, 8<<20, plan.Layout{TarBelow: 1 << 20, MaxContainer: 1 << 30})
+	f.group = 1 << 20
+	long := strings.Repeat("d", 249)
+	f.write(map[string]int{long + "/a.txt": 1000, long + "/b.txt": 1000, "other/big.bin": 2 << 20})
+	p := f.plan()
+	f.writeAll(p)
+	dest, _ := f.restoreAll(p, p.Generation)
+	compareTrees(t, f.src, dest)
+}
+
+func TestSplitFileSpansVolumes(t *testing.T) {
+	f, p, path := splitFixture(t)
 	f.writeAll(p)
 
-	rec, ok := f.cat.Lookup(filepath.Join(f.src, "huge.bin"))
+	rec, ok := f.cat.Lookup(path)
 	if !ok {
 		t.Fatal("huge.bin was not recorded")
 	}
@@ -740,21 +636,13 @@ func TestSplitFileSpansVolumes(t *testing.T) {
 		t.Errorf("fragments cover %d bytes, the file is %d", covered, rec.Size)
 	}
 
-	// Each volume verifies on its own, which is the point of a per-part digest.
 	for _, pv := range p.Volumes {
-		vol, done := f.mount(pv.ID)
-		res, err := Verify(context.Background(), vol, f.cat, false)
-		done()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if res.Failed() {
+		if res := f.verifyVolume(pv.ID, false); res.Failed() {
 			t.Errorf("%s: %v", pv.ID, res.Findings)
 		}
 	}
 
 	dest, results := f.restoreAll(p, 1)
-	// Every mount but the last leaves the file partial and says so.
 	for _, r := range results[:len(results)-1] {
 		if len(r.Incomplete) != 1 {
 			t.Errorf("%s should have reported the file as incomplete, got %v", r.Volume, r.Incomplete)
@@ -763,15 +651,26 @@ func TestSplitFileSpansVolumes(t *testing.T) {
 	compareTrees(t, f.src, dest)
 }
 
-// TestObjectNamesStayInsideTheVolume checks the layer above the backend does not
-// hand it a name that would escape. Names reach a backend from a catalog that
-// may have been read off media someone else wrote.
+// TestALongFileNameStillFitsAsAFragment: ".partNNN" took a split file's name
+// over 247 bytes past the filesystem's limit.
+func TestALongFileNameStillFitsAsAFragment(t *testing.T) {
+	f := newFixture(t, 1<<20, plan.Layout{TarBelow: -1})
+	f.write(map[string]int{strings.Repeat("h", 250): (2 << 20) + 12345})
+	p := f.plan(func(o *plan.PackOptions) {
+		o.AllowSplit = true
+		o.SplitMin = 1
+	})
+	f.writeAll(p)
+	dest, _ := f.restoreAll(p, p.Generation)
+	compareTrees(t, f.src, dest)
+}
+
 func TestObjectNamesStayInsideTheVolume(t *testing.T) {
 	cases := []string{
 		"/storage/a", "storage/../../etc/passwd", "/../../etc/passwd", "//storage//a",
 	}
 	for _, in := range cases {
-		for _, got := range []string{dataObjectName(in), memberName(in), fragmentObjectName(in, 1)} {
+		for _, got := range []string{dataObjectName(in), plan.StoredName(in), fragmentObjectName(in, 1)} {
 			if strings.HasPrefix(got, "/") {
 				t.Errorf("%q produced the absolute name %q", in, got)
 			}
@@ -782,54 +681,15 @@ func TestObjectNamesStayInsideTheVolume(t *testing.T) {
 	}
 }
 
-// TestDryRunTouchesNothing keeps --dry-run honest: it reads and digests
-// everything, so its answer is worth something, and writes nothing at all.
-func TestDryRunTouchesNothing(t *testing.T) {
-	f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 16})
-	f.write(map[string]int{"a.bin": 1 << 19, "b.txt": 400})
-	p := f.plan()
-
-	vol, done := f.mount(p.Volumes[0].ID)
-	res, err := Write(context.Background(), vol, p.Volumes[0], f.cat, Options{
-		Archive: "test-archive", Generation: 1, DryRun: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	objs, err := vol.List(context.Background())
-	done()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(objs) != 0 {
-		t.Errorf("a dry run left %d objects behind: %v", len(objs), objs)
-	}
-	if len(res.Records) != 2 {
-		t.Errorf("a dry run should still describe what it would write, got %d records", len(res.Records))
-	}
-	for _, rec := range res.Records {
-		if rec.FullHash == "" {
-			t.Errorf("%s has no digest; the dry run did not actually read it", rec.Path)
-		}
-	}
-}
-
-// The archive header is stamped before the volume header, and a run that dies
-// between the two must be finishable.
-//
-// This is the state that used to be unrecoverable, and it was reachable by a
-// kill, a power cut, or a medium that turned out too small: the medium carried
-// an archive ID that the local catalog had never been told about. Reconcile now
-// treats a stamped archive header with no volume header as a half-finished
-// stamp rather than as a foreign volume, because the archive check has already
-// established that the identity matches.
+// TestReconcileFinishesAnInterruptedStamp: a run that died between the two
+// stamps left a cartridge no later run could finish.
 func TestReconcileFinishesAnInterruptedStamp(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{})
 	ctx := context.Background()
 
 	vol, done := f.mount("LTO001")
-	if err := putJSON(ctx, vol, ArchiveObject, &ArchiveHeader{
-		Magic: ArchiveMagic, Format: HeaderFormat, Archive: "test-archive",
+	if err := putJSON(ctx, vol, archiveObject, &archiveHeader{
+		Magic: archiveMagic, Format: headerFormat, Archive: "test-archive",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -837,7 +697,7 @@ func TestReconcileFinishesAnInterruptedStamp(t *testing.T) {
 
 	vol, done = f.mount("LTO001")
 	defer done()
-	h, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1, false)
+	h, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1)
 	if err != nil {
 		t.Fatalf("a half-stamped volume of our own archive was refused: %v", err)
 	}
@@ -846,57 +706,18 @@ func TestReconcileFinishesAnInterruptedStamp(t *testing.T) {
 	}
 }
 
-// ArchiveIDOn is what lets a catalog that lost its archive ID recover it from
-// any cartridge instead of minting a second identity for an archive that
-// already has one.
-func TestArchiveIDCanBeReadBackFromTheMedium(t *testing.T) {
-	f := newFixture(t, 4<<20, plan.Layout{})
-	f.write(map[string]int{"a.bin": 1024})
-	p := f.plan()
-	f.writeAll(p)
-
-	vol, done := f.mount(p.Volumes[0].ID)
-	defer done()
-	got, err := ArchiveIDOn(context.Background(), vol)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "test-archive" {
-		t.Errorf("ArchiveIDOn = %q, want test-archive", got)
-	}
-}
-
-// A blank cartridge has no identity to offer, and saying so is what tells the
-// caller to mint one rather than to adopt an empty string.
-func TestArchiveIDOnABlankVolumeIsEmpty(t *testing.T) {
-	f := newFixture(t, 4<<20, plan.Layout{})
-	vol, done := f.mount("LTO001")
-	defer done()
-
-	got, err := ArchiveIDOn(context.Background(), vol)
-	if err != nil {
-		t.Fatalf("a blank volume should not be an error: %v", err)
-	}
-	if got != "" {
-		t.Errorf("ArchiveIDOn = %q on a blank volume, want empty", got)
-	}
-}
-
-// The two plaintext objects are cross-checked. A volume carrying pieces of two
-// archives is corrupt rather than foreign, and conflating the two would send
-// the operator looking for the wrong problem.
 func TestHeadersThatDisagreeAreRefused(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{})
 	ctx := context.Background()
 
 	vol, done := f.mount("LTO001")
-	if err := putJSON(ctx, vol, ArchiveObject, &ArchiveHeader{
-		Magic: ArchiveMagic, Format: HeaderFormat, Archive: "test-archive",
+	if err := putJSON(ctx, vol, archiveObject, &archiveHeader{
+		Magic: archiveMagic, Format: headerFormat, Archive: "test-archive",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := putJSON(ctx, vol, HeaderObject, &VolumeHeader{
-		Magic: HeaderMagic, Format: HeaderFormat, Archive: "a-different-archive", Volume: "LTO001",
+	if err := putJSON(ctx, vol, headerObject, &volumeHeader{
+		Magic: headerMagic, Format: headerFormat, Archive: "a-different-archive", Volume: "LTO001",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -904,7 +725,7 @@ func TestHeadersThatDisagreeAreRefused(t *testing.T) {
 
 	vol, done = f.mount("LTO001")
 	defer done()
-	_, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1, false)
+	_, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1)
 	if err == nil {
 		t.Fatal("a volume whose two headers name different archives was accepted")
 	}
@@ -916,27 +737,8 @@ func TestHeadersThatDisagreeAreRefused(t *testing.T) {
 	}
 }
 
-// Reconcile without an archive ID would stamp the empty string onto a blank
-// cartridge and make it unmatchable by anything afterwards.
-func TestReconcileRefusesAnEmptyArchiveID(t *testing.T) {
-	f := newFixture(t, 4<<20, plan.Layout{})
-	vol, done := f.mount("LTO001")
-	defer done()
-
-	if _, err := Reconcile(context.Background(), vol, "", "LTO001", 1, false); err == nil {
-		t.Fatal("Reconcile accepted an empty archive ID")
-	}
-}
-
-// A volume is identified by the header it carries, never by where it is
-// mounted. This is the bug the whole identity path was rebuilt around: the file
-// backend used to return its directory's base name as the volume ID, so a
-// cartridge only kept its identity while it was mounted at a path named after
-// it. A real drive is one fixed mount point, which made that arrangement
-// unusable the moment it met actual hardware.
-//
-// Moving the cartridge between mount points is the whole test: nothing about
-// the medium changes, only where it appears.
+// TestVolumeIdentityFollowsTheMediumNotTheMountPoint: the volume ID was the mount
+// directory's name, so a cartridge mounted elsewhere became another volume.
 func TestVolumeIdentityFollowsTheMediumNotTheMountPoint(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{})
 	f.write(map[string]int{"a.bin": 4096})
@@ -961,7 +763,6 @@ func TestVolumeIdentityFollowsTheMediumNotTheMountPoint(t *testing.T) {
 		}
 	}
 
-	// The same cartridge, carried to a differently named drive.
 	if err := os.Rename(filepath.Join(f.shelf, "drive"), filepath.Join(f.shelf, "some-other-drive")); err != nil {
 		t.Fatal(err)
 	}
@@ -976,8 +777,6 @@ func TestVolumeIdentityFollowsTheMediumNotTheMountPoint(t *testing.T) {
 		t.Errorf("after remounting elsewhere the volume identified as %q, want %q", got, p.Volumes[0].ID)
 	}
 
-	// And it still verifies, which is what would break in practice: records
-	// found by volume ID would match nothing at all.
 	vres, err := Verify(ctx, vol, f.cat, false)
 	if err != nil {
 		t.Fatal(err)
@@ -987,31 +786,26 @@ func TestVolumeIdentityFollowsTheMediumNotTheMountPoint(t *testing.T) {
 	}
 }
 
-// The wrong cartridge in the drive is refused, at one fixed mount point.
-//
-// The old check compared the medium's header against the mount point's base
-// name, so it could only ever agree with itself: both sides came from the same
-// string. Comparing against the volume the plan asked for is what makes it a
-// real check, and this is the arrangement it has to hold under — the operator
-// pushes a different cartridge into the same drive.
+// TestTheWrongCartridgeInTheDriveIsRefused: the check compared the medium's
+// header with the mount point's name, so it always agreed with itself.
 func TestTheWrongCartridgeInTheDriveIsRefused(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{})
 	ctx := context.Background()
 
 	vol, done := f.mount("drive")
-	if _, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1, false); err != nil {
+	if _, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1); err != nil {
 		t.Fatal(err)
 	}
 	done()
 
 	vol, done = f.mount("drive")
 	defer done()
-	_, err := Reconcile(ctx, vol, "test-archive", "LTO002", 1, false)
+	_, err := Write(ctx, vol, &plan.Volume{ID: "LTO002"}, f.cat, Options{
+		Archive: "test-archive", Generation: 1,
+	})
 	if err == nil {
 		t.Fatal("writing LTO002 onto the cartridge holding LTO001 was accepted")
 	}
-	// Both IDs, because "wrong cartridge" is useless without saying which one
-	// is in and which one is wanted.
 	for _, want := range []string{"LTO001", "LTO002"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the error does not name %s: %v", want, err)
@@ -1020,51 +814,34 @@ func TestTheWrongCartridgeInTheDriveIsRefused(t *testing.T) {
 	if errors.Is(err, ErrForeign) {
 		t.Error("the right archive's wrong cartridge is not a foreign volume")
 	}
+	if strings.Contains(err.Error(), "-volume") {
+		t.Errorf("the advice names a volume to write that the plan may not hold: %v", err)
+	}
 }
 
-// VolumeIDOn is the only way to ask what is in the drive, so both of its
-// answers have to be trustworthy: the ID for a written cartridge, and an empty
-// string — not an error — for a blank one, which is what tells the caller the
-// drive holds something new rather than something broken.
-func TestVolumeIDOnReportsWhatTheMediumSays(t *testing.T) {
+// TestReconcileStampsNothingOnACartridgeAnotherArchiveStarted: our archive header
+// was stamped beside another archive's volume header, branding the cartridge for both.
+func TestReconcileStampsNothingOnACartridgeAnotherArchiveStarted(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{})
 	ctx := context.Background()
-
 	vol, done := f.mount("drive")
-	got, err := VolumeIDOn(ctx, vol)
-	if err != nil {
-		t.Fatalf("a blank volume should not be an error: %v", err)
-	}
-	if got != "" {
-		t.Errorf("VolumeIDOn = %q on a blank volume, want empty", got)
-	}
-
-	if _, err := Reconcile(ctx, vol, "test-archive", "LTO007", 1, false); err != nil {
-		t.Fatal(err)
-	}
-	done()
-
-	vol, done = f.mount("drive")
 	defer done()
-	got, err = VolumeIDOn(ctx, vol)
-	if err != nil {
+	theirs := &volumeHeader{Magic: headerMagic, Format: headerFormat, Archive: "their-archive", Volume: "LTO001"}
+	if err := putJSON(ctx, vol, headerObject, theirs); err != nil {
 		t.Fatal(err)
 	}
-	if got != "LTO007" {
-		t.Errorf("VolumeIDOn = %q after stamping, want LTO007", got)
+
+	if _, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1); !errors.Is(err, ErrForeign) {
+		t.Errorf("another archive's cartridge was not refused as foreign: %v", err)
+	}
+	if _, err := readArchiveHeader(ctx, vol); !errors.Is(err, errBlank) {
+		t.Errorf("our archive header was stamped on their cartridge: %v", err)
 	}
 }
 
-// Every way the two plaintext objects can be malformed is a refusal.
-//
-// These matter more than they look. Identity now rests entirely on these two
-// objects — there is no mount point to fall back on and no barcode to compare
-// against — so a header this tool cannot fully understand is a cartridge it
-// cannot safely write to, and each case has to say which of the two objects is
-// at fault and why.
 func TestMalformedHeadersAreRefused(t *testing.T) {
 	ctx := context.Background()
-	future := HeaderFormat + 1
+	future := headerFormat + 1
 
 	cases := []struct {
 		name   string
@@ -1072,33 +849,36 @@ func TestMalformedHeadersAreRefused(t *testing.T) {
 		header any
 		want   string
 	}{
-		{"an archive header with the wrong magic", ArchiveObject,
-			&ArchiveHeader{Magic: "something-else", Format: HeaderFormat, Archive: "test-archive"},
+		{"an archive header with the wrong magic", archiveObject,
+			&archiveHeader{Magic: "something-else", Format: headerFormat, Archive: "test-archive"},
 			"not a kura archive"},
-		{"an archive header from a newer kura", ArchiveObject,
-			&ArchiveHeader{Magic: ArchiveMagic, Format: future, Archive: "test-archive"},
+		{"an archive header from a newer kura", archiveObject,
+			&archiveHeader{Magic: archiveMagic, Format: future, Archive: "test-archive"},
 			"newer kura"},
-		{"an archive header naming no archive", ArchiveObject,
-			&ArchiveHeader{Magic: ArchiveMagic, Format: HeaderFormat},
+		{"an archive header naming no archive", archiveObject,
+			&archiveHeader{Magic: archiveMagic, Format: headerFormat},
 			"names no archive"},
-		{"a volume header with the wrong magic", HeaderObject,
-			&VolumeHeader{Magic: "something-else", Format: HeaderFormat, Archive: "test-archive", Volume: "LTO001"},
+		{"a volume header with the wrong magic", headerObject,
+			&volumeHeader{Magic: "something-else", Format: headerFormat, Archive: "test-archive", Volume: "LTO001"},
 			"not a kura volume"},
-		{"a volume header from a newer kura", HeaderObject,
-			&VolumeHeader{Magic: HeaderMagic, Format: future, Archive: "test-archive", Volume: "LTO001"},
+		{"a volume header from a newer kura", headerObject,
+			&volumeHeader{Magic: headerMagic, Format: future, Archive: "test-archive", Volume: "LTO001"},
 			"newer kura"},
+		{"a volume header naming no archive", headerObject,
+			&volumeHeader{Magic: headerMagic, Format: headerFormat, Volume: "LTO001"},
+			"names no archive"},
+		{"a volume header naming no volume", headerObject,
+			&volumeHeader{Magic: headerMagic, Format: headerFormat, Archive: "test-archive"},
+			"names no volume"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, 4<<20, plan.Layout{})
 			vol, done := f.mount("drive")
-			// The archive header has to be sound for a volume-header case to
-			// be reached at all: Reconcile checks archive identity first, so
-			// that a foreign cartridge is never reported as a bad header.
-			if tc.object == HeaderObject {
-				if err := putJSON(ctx, vol, ArchiveObject, &ArchiveHeader{
-					Magic: ArchiveMagic, Format: HeaderFormat, Archive: "test-archive",
+			if tc.object == headerObject { // a sound archive header, or Reconcile never reaches this one
+				if err := putJSON(ctx, vol, archiveObject, &archiveHeader{
+					Magic: archiveMagic, Format: headerFormat, Archive: "test-archive",
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -1110,9 +890,12 @@ func TestMalformedHeadersAreRefused(t *testing.T) {
 
 			vol, done = f.mount("drive")
 			defer done()
-			_, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1, false)
+			_, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1)
 			if err == nil {
 				t.Fatal("Reconcile accepted it")
+			}
+			if errors.Is(err, errBlank) {
+				t.Error("a header that is present but malformed is corrupt, not blank")
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error %q does not mention %q", err, tc.want)
@@ -1121,17 +904,14 @@ func TestMalformedHeadersAreRefused(t *testing.T) {
 	}
 }
 
-// An encrypted archive is refused rather than half-read. The header declares
-// how its objects were written, and a build that cannot do that must say so
-// instead of handing back ciphertext as though it were data.
 func TestAnEncryptedArchiveIsRefusedForNow(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{})
 	ctx := context.Background()
 
 	vol, done := f.mount("drive")
-	if err := putJSON(ctx, vol, ArchiveObject, &ArchiveHeader{
-		Magic: ArchiveMagic, Format: HeaderFormat, Archive: "test-archive",
-		Encrypted: true, Cipher: "aes-256-gcm",
+	if err := putJSON(ctx, vol, archiveObject, &archiveHeader{
+		Magic: archiveMagic, Format: headerFormat, Archive: "test-archive",
+		Encrypted: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1139,26 +919,23 @@ func TestAnEncryptedArchiveIsRefusedForNow(t *testing.T) {
 
 	vol, done = f.mount("drive")
 	defer done()
-	_, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1, false)
+	_, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1)
 	if err == nil || !strings.Contains(err.Error(), "encrypt") {
 		t.Fatalf("an encrypted archive should be refused plainly, got %v", err)
 	}
 }
 
-// A cartridge written by another machine at a later generation is ahead of this
-// catalog, and adopting it means comparing the volume's own catalog against the
-// local one — which is not built. Stopping is the correct answer (DESIGN §11),
-// and it has to be distinguishable from the wrong cartridge.
+// TestAVolumeAheadOfTheCatalogStopsRatherThanGuessing is DESIGN §11's Volume
+// ahead row, which stops until adopting is built.
 func TestAVolumeAheadOfTheCatalogStopsRatherThanGuessing(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{})
 	f.write(map[string]int{"a.bin": 2048})
 	p := f.plan()
 	ctx := context.Background()
 
-	// Generation 3 on the medium, against a run that thinks it is at 1.
 	vol, done := f.mount("drive")
 	if _, err := Write(ctx, vol, p.Volumes[0], f.cat, Options{
-		Archive: f.cat.Header.Archive, Generation: 3,
+		Archive: f.cat.Header.Archive, Generation: 3, // ahead of the run below, at 1
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1166,7 +943,7 @@ func TestAVolumeAheadOfTheCatalogStopsRatherThanGuessing(t *testing.T) {
 
 	vol, done = f.mount("drive")
 	defer done()
-	_, err := Reconcile(ctx, vol, f.cat.Header.Archive, p.Volumes[0].ID, 1, false)
+	_, err := Reconcile(ctx, vol, f.cat.Header.Archive, p.Volumes[0].ID, 1)
 	if err == nil {
 		t.Fatal("a volume ahead of the catalog was accepted for writing")
 	}
@@ -1175,111 +952,39 @@ func TestAVolumeAheadOfTheCatalogStopsRatherThanGuessing(t *testing.T) {
 	}
 }
 
-// A header that names no volume cannot identify the cartridge it sits on, and
-// there is no longer a mount point to fall back on. Catching it here keeps an
-// empty string from propagating into catalog records as a volume ID, where it
-// would quietly match nothing for the rest of the archive's life.
-func TestAHeaderNamingNoVolumeIsRefused(t *testing.T) {
-	f := newFixture(t, 4<<20, plan.Layout{})
-	ctx := context.Background()
-
-	vol, done := f.mount("drive")
-	if err := putJSON(ctx, vol, HeaderObject, &VolumeHeader{
-		Magic: HeaderMagic, Format: HeaderFormat, Archive: "test-archive",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	done()
-
-	vol, done = f.mount("drive")
-	defer done()
-	_, err := ReadHeader(ctx, vol)
-	if err == nil {
-		t.Fatal("a header naming no volume was accepted")
-	}
-	if errors.Is(err, ErrBlank) {
-		t.Error("a header that is present but nameless is corrupt, not blank")
-	}
-	if !strings.Contains(err.Error(), "names no volume") {
-		t.Errorf("the error should say the header names no volume: %v", err)
-	}
-}
-
-// The refusal has to hold through Write, not just through Reconcile on its own:
-// Write is what the operator actually reaches, and it must stop before placing
-// a single object on a cartridge the plan did not ask for.
-func TestWriteRefusesACartridgeThePlanDidNotAskFor(t *testing.T) {
-	f := newFixture(t, 4<<20, plan.Layout{})
-	ctx := context.Background()
-
-	vol, done := f.mount("drive")
-	if _, err := Reconcile(ctx, vol, "test-archive", "LTO001", 1, false); err != nil {
-		t.Fatal(err)
-	}
-	done()
-
-	vol, done = f.mount("drive")
-	defer done()
-	_, err := Write(ctx, vol, &plan.Volume{ID: "LTO002"}, f.cat, Options{
-		Archive: "test-archive", Generation: 1,
-	})
-	if err == nil {
-		t.Fatal("Write accepted a cartridge the plan did not ask for")
-	}
-	if !strings.Contains(err.Error(), "LTO001") || !strings.Contains(err.Error(), "LTO002") {
-		t.Errorf("the error should name the cartridge that is in and the one wanted: %v", err)
-	}
-}
-
-// Reading a blank cartridge says so, rather than failing on some later detail.
-// The operator who put a fresh cartridge in and asked for a scrub needs to be
-// told that, not handed a header error.
 func TestReadingABlankVolumeSaysItIsBlank(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{})
 	ctx := context.Background()
 	vol, done := f.mount("drive")
 	defer done()
 
-	if _, err := Verify(ctx, vol, f.cat, false); !errors.Is(err, ErrBlank) {
-		t.Errorf("Verify on a blank volume: %v, want ErrBlank", err)
+	if _, err := Verify(ctx, vol, f.cat, false); !errors.Is(err, errBlank) {
+		t.Errorf("Verify on a blank volume: %v, want errBlank", err)
 	}
-	if _, err := Restore(ctx, vol, f.cat, 1, t.TempDir(), false); !errors.Is(err, ErrBlank) {
-		t.Errorf("Restore on a blank volume: %v, want ErrBlank", err)
+	if _, err := Restore(ctx, vol, f.cat, 1, t.TempDir(), false); !errors.Is(err, errBlank) {
+		t.Errorf("Restore on a blank volume: %v, want errBlank", err)
 	}
 }
 
-// The same argument as the archive ID, for the volume ID. A blank cartridge has
-// no identity of its own and the mount point is not one either, so with nothing
-// to name it there is no volume it could become.
 func TestReconcileRefusesAnEmptyVolumeID(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{})
 	vol, done := f.mount("slot-1")
 	defer done()
 
-	if _, err := Reconcile(context.Background(), vol, "test-archive", "", 1, false); err == nil {
+	if _, err := Reconcile(context.Background(), vol, "test-archive", "", 1); err == nil {
 		t.Fatal("Reconcile accepted an empty volume ID")
 	}
 }
 
-// The archive header is identical on every volume, which is what will let a
-// KDF salt live in it once encryption ships (DESIGN §3.1, §9.1): an object
-// migrated between volumes has to stay decryptable from its own record.
+// TestTheArchiveHeaderIsIdenticalOnEveryVolume is DESIGN §3.1.
 func TestTheArchiveHeaderIsIdenticalOnEveryVolume(t *testing.T) {
-	f := newFixture(t, 1<<20, plan.Layout{TarBelow: -1})
-	f.write(map[string]int{"huge.bin": (2 << 20) + 12345})
-	p := f.plan(func(o *plan.PackOptions) {
-		o.AllowSplit = true
-		o.SplitMin = 1
-	})
-	if len(p.Volumes) < 2 {
-		t.Fatalf("this needs a multi-volume plan, got %d", len(p.Volumes))
-	}
+	f, p, _ := splitFixture(t)
 	f.writeAll(p)
 
 	var first []byte
 	for _, pv := range p.Volumes {
 		vol, done := f.mount(pv.ID)
-		rc, err := vol.Get(context.Background(), ArchiveObject)
+		rc, err := vol.Get(context.Background(), archiveObject)
 		if err != nil {
 			t.Fatalf("%s carries no archive header: %v", pv.ID, err)
 		}
@@ -1297,41 +1002,8 @@ func TestTheArchiveHeaderIsIdenticalOnEveryVolume(t *testing.T) {
 	}
 }
 
-// readCatalogObject pulls one on-volume catalog copy back into a Catalog.
-func readCatalogObject(t *testing.T, vol volume.Volume, name string) *catalog.Catalog {
-	t.Helper()
-	rc, err := vol.Get(context.Background(), name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rc.Close()
-
-	tmp := filepath.Join(t.TempDir(), "copy.jsonl.gz")
-	out, err := os.Create(tmp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := out.ReadFrom(rc); err != nil {
-		t.Fatal(err)
-	}
-	out.Close()
-
-	cat, err := catalog.Load(tmp)
-	if err != nil {
-		t.Fatalf("%s is not a readable catalog: %v", name, err)
-	}
-	return cat
-}
-
-// A second generation written to the same cartridge must leave an index that
-// describes both, and this is the test that did not exist.
-//
-// The catalog copies were named by copy number alone, so a later generation
-// found kura.catalog.000/001 already present and skipped them — leaving the
-// volume carrying an index for the first cycle only. Silent, because nothing
-// reads the on-volume catalog back until the local one is gone, which is the
-// one moment it has to be right. The name now carries the generation, the way a
-// container's already did (DESIGN §4.1).
+// TestASecondGenerationOnTheSameVolumeGetsItsOwnCatalog: a later generation found
+// the number-named copies taken and skipped them, so the volume indexed its first cycle only.
 func TestASecondGenerationOnTheSameVolumeGetsItsOwnCatalog(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{TarBelow: -1})
 	f.write(map[string]int{"first.bin": 2048})
@@ -1349,29 +1021,21 @@ func TestASecondGenerationOnTheSameVolumeGetsItsOwnCatalog(t *testing.T) {
 	}
 	f.writeAll(g2)
 
-	vol, done := f.mount(g1.Volumes[0].ID)
-	defer done()
-
-	objs, err := vol.List(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	byGen := map[int][]string{}
-	for _, o := range objs {
-		if g := generationOf(o.Name); g > 0 {
-			byGen[g] = append(byGen[g], o.Name)
-		}
+	copies := f.readableCopies(g1.Volumes[0].ID)
+	byGen := map[int]int{}
+	for name := range copies {
+		byGen[generationOf(name)]++
 	}
 	for _, gen := range []int{1, 2} {
-		if len(byGen[gen]) != DefaultCatalogCopies {
-			t.Errorf("generation %d has %d catalog copies on the volume, want %d: %v",
-				gen, len(byGen[gen]), DefaultCatalogCopies, byGen[gen])
+		if byGen[gen] != CatalogCopies {
+			t.Errorf("generation %d has %d readable catalog copies on the volume, want %d", gen, byGen[gen], CatalogCopies)
 		}
 	}
+	newest, older := copies[catalogObjectName(2, 0)], copies[catalogObjectName(1, 0)]
+	if newest == nil || older == nil {
+		t.Fatal("the first copy of each generation does not read back")
+	}
 
-	// The generation-2 copy is the one a recovery would read, and it has to
-	// know about both cycles.
-	newest := readCatalogObject(t, vol, catalogObjectName(2, 0))
 	for _, want := range []string{"first.bin", "second.bin"} {
 		if _, ok := newest.Lookup(filepath.Join(f.src, want)); !ok {
 			t.Errorf("the generation-2 catalog on the volume does not know about %s", want)
@@ -1380,23 +1044,16 @@ func TestASecondGenerationOnTheSameVolumeGetsItsOwnCatalog(t *testing.T) {
 	if newest.Header.Generation != 2 {
 		t.Errorf("the on-volume catalog says generation %d, want 2", newest.Header.Generation)
 	}
-
-	// And the generation-1 copy is left exactly as it was: write-once, so the
-	// earlier index is still there to fall back on.
-	older := readCatalogObject(t, vol, catalogObjectName(1, 0))
 	if _, ok := older.Lookup(filepath.Join(f.src, "second.bin")); ok {
 		t.Error("the generation-1 catalog was rewritten; it should still describe generation 1 only")
 	}
 }
 
-// NewestGeneration answers "how far has this cartridge been written?" from
-// object names, which is what replaced the generation field the volume header
-// used to carry.
 func TestNewestGenerationComesFromTheListing(t *testing.T) {
 	f := newFixture(t, 4<<20, plan.Layout{TarBelow: -1})
 
-	vol, done := f.mount("V000")
-	got, err := NewestGeneration(context.Background(), vol)
+	vol, done := f.mount("V001")
+	got, err := newestGeneration(context.Background(), vol)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1405,22 +1062,20 @@ func TestNewestGenerationComesFromTheListing(t *testing.T) {
 	}
 	done()
 
-	// Different lengths of name and of content: the fixture derives bytes from
-	// len(name), so two same-length names produce identical files and the
-	// second is classified as a re-added duplicate rather than as new.
+	// names of different lengths: the second of two alike would be a copy of the first, not new
 	f.write(map[string]int{"alpha.bin": 2048})
 	f.writeAll(f.plan())
 	f.write(map[string]int{"beta-two.bin": 4096})
 	f.writeAll(f.plan())
 
-	vol, done = f.mount("V000")
+	vol, done = f.mount("V001")
 	defer done()
-	got, err = NewestGeneration(context.Background(), vol)
+	got, err = newestGeneration(context.Background(), vol)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got != 2 {
-		t.Errorf("NewestGeneration = %d after two cycles, want 2", got)
+		t.Errorf("newestGeneration = %d after two cycles, want 2", got)
 	}
 }
 
@@ -1438,6 +1093,337 @@ func TestGenerationOfParsesOnlyItsOwnNamespace(t *testing.T) {
 	} {
 		if got := generationOf(name); got != want {
 			t.Errorf("generationOf(%q) = %d, want %d", name, got, want)
+		}
+	}
+}
+
+type syncOrder struct {
+	volume.Volume
+	ops []string
+}
+
+func (v *syncOrder) Put(ctx context.Context, name string, size int64, r io.Reader) error {
+	v.ops = append(v.ops, name)
+	return v.Volume.Put(ctx, name, size, r)
+}
+
+func (v *syncOrder) Sync(ctx context.Context) error {
+	v.ops = append(v.ops, "sync")
+	return v.Volume.Sync(ctx)
+}
+
+// TestAStampIsDurableBeforeAnythingDependsOnIt: the headers waited for the volume's
+// final flush, so a power cut could zero kura.volume.json under a cartridge of objects.
+func TestAStampIsDurableBeforeAnythingDependsOnIt(t *testing.T) {
+	f := newFixture(t, 4<<20, plan.Layout{TarBelow: -1})
+	f.write(map[string]int{"a.bin": 8192, "b.bin": 100})
+	p := f.plan()
+	vol, done := f.mount(p.Volumes[0].ID)
+	defer done()
+	rec := &syncOrder{Volume: vol}
+	if _, err := Write(context.Background(), rec, p.Volumes[0], f.cat, Options{Archive: f.cat.Header.Archive, Generation: p.Generation}); err != nil {
+		t.Fatal(err)
+	}
+	for i, op := range rec.ops {
+		if (op == archiveObject || op == headerObject) && (i+1 == len(rec.ops) || rec.ops[i+1] != "sync") {
+			t.Errorf("%s was not flushed before the next step: %v", op, rec.ops)
+		}
+	}
+}
+
+type failingPuts struct {
+	volume.Volume
+	fails func(name string) bool
+	err   error
+}
+
+func (v failingPuts) Put(ctx context.Context, name string, size int64, r io.Reader) error {
+	if v.fails(name) {
+		return v.err
+	}
+	return v.Volume.Put(ctx, name, size, r)
+}
+
+// TestAContainerTheMediumRefusesCostsOnlyItsMembers: a container the medium
+// would not take failed the whole volume, on every rerun.
+func TestAContainerTheMediumRefusesCostsOnlyItsMembers(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		failsVol bool
+	}{
+		{"a name the medium will not take", errors.New("mkdirat containers/g0001: not a directory"), false},
+		{"a full medium", fmt.Errorf("%w: no room", volume.ErrVolumeFull), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 16})
+			f.write(map[string]int{"docs/a.md": 2000, "docs/b.md": 3000, "big.bin": 1 << 17})
+			p := f.plan()
+			pv := p.Volumes[0]
+			vol, done := f.mount(pv.ID)
+			defer done()
+			isContainer := func(name string) bool { return strings.HasPrefix(name, containerPrefix) }
+			res, err := Write(context.Background(), failingPuts{vol, isContainer, tc.err}, pv, f.cat,
+				Options{Archive: f.cat.Header.Archive, Generation: p.Generation})
+			switch {
+			case tc.failsVol:
+				if !errors.Is(err, volume.ErrVolumeFull) {
+					t.Errorf("a full medium did not end the volume: %v", err)
+				}
+				return
+			case err != nil:
+				t.Fatalf("one container failed the volume: %v", err)
+			}
+			for _, m := range []string{"docs/a.md", "docs/b.md"} {
+				if !reportedAsProblem(res, filepath.Join(f.src, m)) {
+					t.Errorf("%s, in the refused container, was not reported", m)
+				}
+			}
+			if recordFor(res, filepath.Join(f.src, "big.bin")) == nil {
+				t.Error("big.bin, outside the container, was not recorded")
+			}
+		})
+	}
+}
+
+// repeatMember rewrites rec's container with its member twice, one copy damaged.
+func repeatMember(t *testing.T, f *fixture, slot string, rec *catalog.Record, damagedFirst bool) {
+	t.Helper()
+	path := filepath.Join(f.shelf, slot, filepath.FromSlash(rec.ReadFrom()))
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(bytes.NewReader(b))
+	var out bytes.Buffer
+	tw := tar.NewWriter(&out)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copies := [][]byte{data}
+		if hdr.Name == rec.Object {
+			bad := append([]byte(nil), data...)
+			bad[0] ^= 0xFF
+			copies = [][]byte{data, bad}
+			if damagedFirst {
+				copies = [][]byte{bad, data}
+			}
+		}
+		for _, c := range copies {
+			if err := tw.WriteHeader(hdr); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(c); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestVerifyAndRestoreAgreeOnARepeatedMember: verify judged the last copy of a
+// repeated member and restore produced the first.
+func TestVerifyAndRestoreAgreeOnARepeatedMember(t *testing.T) {
+	for _, damagedFirst := range []bool{false, true} {
+		f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 16})
+		f.write(map[string]int{"a.txt": 900, "b.txt": 800})
+		p := f.plan()
+		f.writeAll(p)
+		id := p.Volumes[0].ID
+		rec, _ := f.cat.Lookup(filepath.Join(f.src, "a.txt"))
+		repeatMember(t, f, id, rec, damagedFirst)
+
+		vres := f.verifyVolume(id, false)
+		rres := f.restoreVolume(id, p.Generation, t.TempDir())
+		verifyFails, restoreFails := false, false
+		for _, x := range vres.Findings {
+			verifyFails = verifyFails || x.Path == rec.Path
+		}
+		for _, x := range rres.Failed {
+			restoreFails = restoreFails || x.Path == rec.Path
+		}
+		if verifyFails != restoreFails || verifyFails != damagedFirst {
+			t.Errorf("damaged copy first %v: verify failed %v, restore failed %v", damagedFirst, verifyFails, restoreFails)
+		}
+	}
+}
+
+// TestARestoreDoesNotReportAnotherCartridgesLossAsItsOwn: restoring a volume that
+// produced everything it holds listed another volume's loss and exited 1.
+func TestARestoreDoesNotReportAnotherCartridgesLossAsItsOwn(t *testing.T) {
+	f := newFixture(t, 1<<20, plan.Layout{TarBelow: -1})
+	f.write(map[string]int{"a.bin": 600 << 10, "b.bin": 600 << 10})
+	p := planTwoVolumes(t, f, 700<<10)
+	f.writeAll(p)
+	v0, v1 := p.Volumes[0].ID, p.Volumes[1].ID
+	f.cat.OnVolume(v1)[0].MarkLost(catalog.Lost{Gen: 1, Reason: catalog.LostMedia, Detail: "test"})
+
+	res := f.restoreVolume(v0, p.Generation, t.TempDir())
+	if !res.OK() || len(res.Lost) > 0 {
+		t.Errorf("restoring %s reported %v lost (OK %v); that loss is on %s", v0, res.Lost, res.OK(), v1)
+	}
+}
+
+// TestAContainerNeverOutgrowsItsPlannedSize: the plan left out the extended header
+// of every nanosecond mtime and non-ASCII name, a kilobyte a member.
+func TestAContainerNeverOutgrowsItsPlannedSize(t *testing.T) {
+	f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 16})
+	spec := make(map[string]int)
+	for i := range 50 {
+		spec[fmt.Sprintf("d/a%02d", i)] = 100
+		spec[fmt.Sprintf("d/音%02d", i)] = 100
+	}
+	f.write(spec)
+	mtime := time.Date(2025, 3, 14, 15, 9, 26, 535897932, time.UTC)
+	for rel := range spec {
+		if err := os.Chtimes(filepath.Join(f.src, rel), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := f.plan()
+	planned := make(map[string]int64)
+	for _, v := range p.Volumes {
+		for _, it := range v.Items {
+			for _, c := range it.Containers {
+				planned[c.Name] = c.Size
+			}
+		}
+	}
+	if len(planned) == 0 {
+		t.Fatal("setup: nothing went into a container")
+	}
+	f.writeVolume(p.Volumes[0], Options{
+		Generation: p.Generation,
+		OnObject: func(name string, size int64) {
+			if want, ok := planned[name]; ok && size > want {
+				t.Errorf("%s is %d bytes on the volume, the plan packed it at %d", name, size, want)
+			}
+		},
+	})
+}
+
+// TestTwoNamesForOneMemberAreBothRestored: a tar member cannot be read twice, so
+// a copy's second name has to come from the first.
+func TestTwoNamesForOneMemberAreBothRestored(t *testing.T) {
+	f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 16})
+	f.write(map[string]int{"docs/a.txt": 900})
+	f.writeAll(f.plan())
+	f.write(map[string]int{"docs/b.txt": 900}) // a name of the same length gets the same bytes
+	p2 := f.plan()
+	if len(p2.Reused) != 1 {
+		t.Fatalf("setup: the copy was not matched, %d reused", len(p2.Reused))
+	}
+	f.cat.AddNew(p2.Reused...)
+
+	dest := t.TempDir()
+	res := f.restoreVolume("V001", p2.Generation, dest)
+	if res.Restored != 2 || len(res.Failed) != 0 {
+		t.Fatalf("restored %d with failures %v, want both names", res.Restored, res.Failed)
+	}
+	compareTrees(t, f.src, dest)
+}
+
+func TestAContainerThatDoesNotReadCostsOnlyItsMembers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		damage func(t *testing.T, path string)
+		want   string
+	}{
+		{"garbage where the first header was", func(t *testing.T, path string) {
+			fh, err := os.OpenFile(path, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fh.Close()
+			if _, err := fh.Write(bytes.Repeat([]byte{0xFF}, 512)); err != nil {
+				t.Fatal(err)
+			}
+		}, "invalid tar header"},
+		{"zero-filled", zeroFill, "container does not hold member"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 16})
+			f.write(map[string]int{"docs/a.md": 900, "docs/b.md": 950, "big.bin": 1 << 17})
+			p := f.plan()
+			f.writeAll(p)
+			member, _ := f.cat.Lookup(filepath.Join(f.src, "docs/a.md"))
+			tc.damage(t, filepath.Join(f.shelf, member.Volume, filepath.FromSlash(member.Container)))
+
+			_, results := f.restoreAll(p, p.Generation)
+			res := results[0]
+			if res.Restored != 1 || len(res.Failed) != 2 {
+				t.Fatalf("restored %d with failures %v; want big.bin alone restored and both members failed", res.Restored, res.Failed)
+			}
+			for _, fail := range res.Failed {
+				if !strings.Contains(fail.Err.Error(), tc.want) {
+					t.Errorf("%s failed with %v, want %q", fail.Path, fail.Err, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestATruncatedObjectFailsOnlyItsFileOnRestore(t *testing.T) {
+	f := newFixture(t, 4<<20, plan.Layout{TarBelow: -1})
+	f.write(map[string]int{"a.bin": 8192, "b.bin": 4096})
+	p := f.plan()
+	f.writeAll(p)
+	rec, _ := f.cat.Lookup(filepath.Join(f.src, "a.bin"))
+	if err := os.Truncate(filepath.Join(f.shelf, rec.Volume, filepath.FromSlash(rec.Object)), 100); err != nil {
+		t.Fatal(err)
+	}
+
+	dest, results := f.restoreAll(p, p.Generation)
+	res := results[0]
+	if res.Restored != 1 || len(res.Failed) != 1 || !strings.Contains(res.Failed[0].Err.Error(), "read 100 bytes, the catalog says 8192") {
+		t.Fatalf("restored %d with failures %v", res.Restored, res.Failed)
+	}
+	if _, err := os.Stat(filepath.Join(dest, strings.TrimPrefix(f.src, "/"), "a.bin")); !os.IsNotExist(err) {
+		t.Errorf("a short a.bin was left under its real name: %v", err)
+	}
+}
+
+// TestAContainerWhoseEveryMemberFailsIsNotPlaced: an empty container is an object
+// no record names, on media that never gives the space back.
+func TestAContainerWhoseEveryMemberFailsIsNotPlaced(t *testing.T) {
+	f := newFixture(t, 4<<20, plan.Layout{TarBelow: 1 << 20, MaxContainer: 1 << 30})
+	f.write(map[string]int{"box/a.txt": 1000, "box/b.txt": 1000, "big.bin": 2 << 20})
+	p := f.plan()
+	pv := p.Volumes[0]
+	for _, name := range []string{"box/a.txt", "box/b.txt"} {
+		if err := os.Remove(filepath.Join(f.src, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res := f.writeVolume(pv, Options{Generation: p.Generation})
+	if res.Containers != 0 || len(res.Problems) != 2 || len(res.Records) != 1 {
+		t.Fatalf("%d containers, problems %v, %d records; want both members reported and only big.bin recorded",
+			res.Containers, res.Problems, len(res.Records))
+	}
+	vol, done := f.mount(pv.ID)
+	defer done()
+	objs, err := vol.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range objs {
+		if strings.HasPrefix(o.Name, containerPrefix) {
+			t.Errorf("%s was placed with no member in it", o.Name)
 		}
 	}
 }

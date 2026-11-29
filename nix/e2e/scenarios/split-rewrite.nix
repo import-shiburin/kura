@@ -1,23 +1,14 @@
-# A file that spans cartridges, rewritten between them.
+# The rewrite keeps the size and puts the mtime back, leaving ctime as the only trace (DESIGN §6).
 #
-# A split file is the one kind of file the writer only ever sees a piece of at
-# a time, days apart on real hardware. Each fragment is digested on its own,
-# and that is the right granularity for verifying one cartridge at a time — but
-# the fragments have to be pieces of one file. Whole objects are checked against
-# the plan before they are read; fragments are not, and their record carries
-# none of the ctime, inode or mode a whole file's record does.
-#
-# The rewrite here keeps the size and puts the mtime back, which on a real
-# filesystem leaves ctime as the only stat-level trace: the case DESIGN §6 is
-# built around, and the one a record without a ctime cannot see.
-#
-# Slots 1-3: the first generation. 4-6: the cycle that has to follow.
+# Slots 1-3: the first generation. 4-6: the cycle that has to follow. 7: the blank write_until_done
+# loads to learn that cycle is spent.
 { lib, pkgs }:
 
 {
   description = "a split file rewritten between cartridges is never stitched from two versions";
 
   cartridges = [
+    48
     48
     48
     48
@@ -33,17 +24,6 @@
     machine.wait_for_unit("multi-user.target")
 
     ORIGINAL = "/tmp/original.bin"
-
-    def rewrite_keeping_mtime(machine, path):
-        prog = (
-            "import os,sys\n"
-            "p=sys.argv[1]; st=os.stat(p)\n"
-            "b=open(p,'rb').read()\n"
-            "t=bytes(x ^ 0x5A for x in range(256))\n"
-            "open(p,'wb').write(b.translate(t))\n"
-            "os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))\n"
-        )
-        machine.succeed(f"python3 -c {shlex.quote(prog)} {shlex.quote(path)}")
 
     def digest(machine, path):
         return machine.succeed(f"sha256sum {shlex.quote(path)}").split()[0]
@@ -62,23 +42,6 @@
             f"python3 -c {shlex.quote(prog)} {shlex.quote(catalog_path())} {shlex.quote(path)}"
         ))
 
-    def write_until_done(first_slot):
-        """Blank cartridges, one per remaining volume, until the plan is spent.
-
-        Returns the last slot actually written; the cartridge that met an
-        exhausted plan stays blank.
-        """
-        slot = first_slot
-        while True:
-            blank(machine, slot)
-            mount = load(machine, slot)
-            status, out = kura_status(machine, "write", "-workdir", WORKDIR, "-mount", mount, "-quiet")
-            unload(machine)
-            if "already been written" in out:
-                return slot - 1
-            assert status == 0, f"writing to slot {slot} failed:\n{out}"
-            slot += 1
-
     with subtest("one file larger than a cartridge"):
         make_source(machine, spec="large=1", seed=81)
         path = machine.succeed(f"find {STORAGE} -type f").strip()
@@ -94,7 +57,7 @@
     with subtest("the first cartridge is written, then the file is rewritten in place"):
         blank(machine, 1)
         write_volume(machine, 1, "-quiet")
-        rewrite_keeping_mtime(machine, path)
+        rewrite_in_place(machine, path, keep_mtime=True)
         assert digest(machine, path) != digest(machine, ORIGINAL)
 
     with subtest("the remaining cartridges are offered the new bytes"):
@@ -140,13 +103,12 @@
             machine, "plan",
             "-root", STORAGE, "-workdir", WORKDIR,
             "-capacity", "24MB", "-allow-split", "-split-min", "1MB",
-            "-start", len(volumes) + 1,
         )
         counts = delta_counts(out)
-        assert counts.get("unchanged", 0) == 0, (
+        assert counts["unchanged"] == 0, (
             f"the rewritten file was settled as unchanged; its mtime was restored and nothing else was checked: {counts}"
         )
-        last = write_until_done(len(volumes) + 1)
+        last = write_until_done(machine, len(volumes) + 1)
 
     with subtest("what comes back is the file as it is now"):
         for s in range(1, last + 1):

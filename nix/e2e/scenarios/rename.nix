@@ -1,14 +1,5 @@
-# A file renamed between cycles.
-#
-# The scan recognises the move — the bytes are on media, nothing needs writing —
-# and the report says so: "already written, moved, copied, or re-added". What
-# has to follow is a catalog record pointing the new path at the old bytes, and
-# that is the seam this scenario walks: scan to plan file to write, across
-# processes, with nothing named.
-#
-# The failure it guards against is silent and permanent. The vacated path is
-# tombstoned, the new one is never recorded, and every later plan matches the
-# file again and drops it again. Only a rewrite gets it back.
+# Regression: the vacated path was tombstoned and the new one never recorded, so every later plan
+# matched the file again and dropped it again.
 { lib, pkgs }:
 
 {
@@ -42,8 +33,6 @@
         assert n1 == files, f"generation 1 holds {n1} files, the tree has {files}"
 
     with subtest("one file moves to a new directory and the scan notices"):
-        # sed rather than head: under the driver's pipefail a reader that
-        # closes the pipe early fails the whole command.
         moved = machine.succeed(f"find {STORAGE} -name 'medium-*' | sort | sed -n 1p").strip()
         assert moved, "no medium-sized file to move"
         machine.succeed(f"mkdir -p {STORAGE}/moved && mv {shlex.quote(moved)} {STORAGE}/moved/")
@@ -52,7 +41,6 @@
             machine, "plan",
             "-root", STORAGE, "-workdir", WORKDIR,
             "-capacity", "48MB", "-max-group", "16MB",
-            "-start", len(gen1) + 1,
         )
         counts = delta_counts(out)
         assert counts["already written"] == 1, f"the move was not matched: {counts}"
@@ -60,9 +48,7 @@
         assert counts["new"] == 0, f"the moved file was treated as new: {counts}"
 
     with subtest("writing that generation records the move"):
-        # A cycle that only moved files usually has no volume to write, but
-        # the generation still has to be recorded. If a later build decides
-        # to write the file afresh instead, it gets blank cartridges.
+        # a cycle that only moved files usually has no volume to write, and still records the generation
         gen2 = plan_volumes(machine)
         slot = len(gen1) + 1
         if gen2:
@@ -71,9 +57,7 @@
                 write_volume(machine, slot)
                 slot += 1
         else:
-            mount = load(machine, 1)
-            kura(machine, "write", "-workdir", WORKDIR, "-mount", mount)
-            unload(machine)
+            write_volume(machine, 1)
 
         n2 = state_file_count(kura(machine, "at-gen", "-workdir", WORKDIR, "2"))
         assert n2 == n1, (
@@ -84,9 +68,8 @@
     with subtest("the next plan has nothing left to say about it"):
         out = kura(
             machine, "plan",
-            "-root", STORAGE, "-workdir", WORKDIR, "-out", "-",
+            "-root", STORAGE, "-workdir", WORKDIR, "-dry-run",
             "-capacity", "48MB", "-max-group", "16MB",
-            "-start", slot,
         )
         counts = delta_counts(out)
         assert counts["already written"] == 0 and counts["new"] == 0, (

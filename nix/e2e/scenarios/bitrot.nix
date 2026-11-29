@@ -1,14 +1,3 @@
-# Damage on the medium, and what the archive does about it.
-#
-# The claim being tested is narrow and is the one the design rests on: kura
-# corrects nothing, so the only useful behaviour is to notice damage, blame
-# exactly the file it destroyed, and get that file written again from the live
-# tree on the next cycle. Condemning a whole container for one bad byte would
-# be a far worse failure than the byte.
-#
-# A byte is flipped at a computed offset inside one tar member rather than at a
-# random position, so the scenario proves attribution rather than proving that
-# something, somewhere, broke.
 { lib, pkgs }:
 
 {
@@ -45,55 +34,38 @@
             f"find {mount}/containers -name '*.tar' -printf '%s %p\\n' | sort -rn | head -1 | cut -d' ' -f2-"
         ).strip()
         assert container, "no container to damage"
-        # Container names carry the grouped item's name, and a grouped range
-        # looks like "[s01 .. s03].part001.tar" — spaces and brackets included.
-        # Anything in the harness that hands one to a shell has to quote it.
+        # quoted: a grouped range is named like "[s01 .. s03].part001.tar"
         member = machine.succeed(f"mktree corrupt-member {shlex.quote(container)}").strip()
         damaged = "/" + member
         machine.log(f"damaged {damaged} inside {container}")
         unload(machine)
 
     with subtest("verify catches it and names the one file it cost"):
-        mount = load(machine, 1)
-        status, out = kura_status(machine, "verify", "-workdir", WORKDIR, "-mount", mount)
-        unload(machine)
-
-        assert status != 0, f"verify passed over a corrupted container:\n{out}"
+        out = verify_volume(machine, 1, fails=True)
         assert_contains(out, "FAILED to read back as recorded", "verify verdict")
         assert_contains(out, damaged, "the damaged file")
         assert_contains(out, "Marked lost in the catalog", "catalog update")
 
     with subtest("the blast radius is one file, not the container"):
-        # Every other member of that container shares the tar and the volume.
-        # If one bad byte condemned all of them the archive would be far more
-        # fragile than the medium is.
         failures = [ln for ln in out.splitlines() if ln.strip().startswith("/srv/storage/")]
         assert len(failures) == 1, f"expected one damaged file, got {len(failures)}:\n" + "\n".join(failures)
 
     with subtest("the inventory reports the loss against the volume that holds it"):
         inventory = kura(machine, "volumes", "-workdir", WORKDIR)
-        assert_contains(inventory, volumes[0], "inventory")
+        row = [ln.split() for ln in inventory.splitlines() if ln.split()[:1] == [volumes[0]]]
+        assert row and row[0][-1] == "1", f"the LOST column does not count one file against {volumes[0]}:\n{inventory}"
         machine.log(inventory)
 
     with subtest("a restore of the damaged volume refuses to look complete"):
-        status, out = kura_status(
-            machine, "restore", "-workdir", WORKDIR,
-            "-mount", load(machine, 1), "-into", "/tmp/partial",
-        )
-        unload(machine)
-        assert status != 0, "a restore missing a lost file reported success"
+        out = restore_volume(machine, 1, "/tmp/partial", fails=True)
+        assert_contains(out, "CANNOT be produced", "the refusal")
+        assert_contains(out, damaged, "the lost file")
 
     with subtest("the next plan re-sources the lost file from the live tree"):
-        # -start is the operator's job: plan allocates volume IDs from that
-        # number without consulting the catalog, because it has no backend to
-        # read partly-filled volumes from. That gap is recorded under "Open" in
-        # CLAUDE.md; until it closes, a second cycle that omits -start reuses
-        # the first cycle's IDs.
         kura(
             machine, "plan",
             "-root", STORAGE, "-workdir", WORKDIR,
             "-capacity", "64MB", "-max-group", "16MB",
-            "-start", len(volumes) + 1,
         )
         plan_text = machine.succeed(f"cat {plan_path()}")
         assert damaged in plan_text, f"generation 2 does not re-source {damaged}"
@@ -106,5 +78,28 @@
             write_volume(machine, slot)
             assert_contains(verify_volume(machine, slot), "Clean.", f"verify of {vid}")
             slot += 1
+
+    with subtest("the marker comes off when a later read finds the bytes intact"):
+        # the byte flipped back stands in for a clean read by another drive (DESIGN §5.1);
+        # regression: nothing ever took a marker off
+        mount = load(machine, 1)
+        machine.succeed(f"mktree corrupt-member {shlex.quote(container)}")
+        out = kura(machine, "verify", "-workdir", WORKDIR, "-mount", mount)
+        unload(machine)
+        assert_contains(out, "Clean.", "the re-read")
+        assert_contains(out, "no longer marked", "the cleared marker")
+        assert_contains(out, damaged, "the file it cleared")
+        kura(machine, "at-gen", "-workdir", WORKDIR, "1")
+
+    with subtest("a damaged copy of the volume's own index fails the scrub and costs no file"):
+        # cut short, as a crash before the end-of-volume Sync leaves it
+        mount = load(machine, 1)
+        machine.succeed(f"truncate -s 100 {mount}/generations/g0001/catalog.001.jsonl.gz")
+        out = kura(machine, "verify", "-workdir", WORKDIR, "-mount", mount, fails=True)
+        unload(machine)
+        assert_contains(out, "of the volume's own bookkeeping did not read back", "the report")
+        assert_contains(out, "catalog.001.jsonl.gz", "the damaged copy")
+        assert_contains(out, "nothing was marked lost", "the verdict")
+        kura(machine, "at-gen", "-workdir", WORKDIR, "1")
   '';
 }

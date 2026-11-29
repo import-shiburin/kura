@@ -3,9 +3,11 @@ package archive
 import (
 	"archive/tar"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,145 +15,125 @@ import (
 	"time"
 
 	"kura/internal/catalog"
+	"kura/internal/plan"
 	"kura/internal/scan"
 	"kura/internal/volume"
 )
 
-// RestoreResult is what one volume contributed to a restore.
 type RestoreResult struct {
-	Volume   string
-	Restored int
-	Bytes    int64
-
-	// Failed lists objects this volume should have produced and could not.
-	Failed []Finding
-
-	// Elsewhere counts objects in the requested generation that live on other
-	// volumes, so the operator is told what still has to be mounted rather than
-	// left to guess from a tree that looks finished.
-	Elsewhere map[string]int
-
-	// Incomplete lists split files whose other fragments are on volumes not yet
-	// restored. They are written as far as this volume can take them, and the
-	// partial file is left with a suffix so nothing mistakes it for the whole.
-	Incomplete []string
-
-	// Lost lists objects the catalog already knows cannot be produced.
-	Lost []string
-
-	// Stopped reports that the operator asked the restore to stop before it had
-	// written everything this volume owed. The files it did write are whole —
-	// each goes through a temporary and a rename — but the tree is not, so this
-	// is never OK.
-	Stopped bool
+	Volume     string
+	Restored   int
+	Bytes      int64
+	Failed     []Finding
+	Elsewhere  map[string]int // what still has to be mounted, by volume
+	Incomplete []string       // split files still under PartialSuffix
+	Lost       []string       // already marked lost, so not attempted
+	Metadata   []Finding      // bookkeeping damage the restore worked around
+	Stopped    bool           // the files written are whole, the tree is not
 }
 
-// OK reports whether everything this volume owed was produced.
 func (r *RestoreResult) OK() bool { return len(r.Failed) == 0 && len(r.Lost) == 0 && !r.Stopped }
 
-// PartialSuffix marks a file that is only as complete as the volumes restored
-// so far. A split file spans cartridges, and a half-written file under its real
-// name is exactly the silent short answer that must never happen.
+// PartialSuffix marks a split file not yet whole: under its real name it would
+// be a silent short answer.
 const PartialSuffix = ".kura-partial"
 
-// Restore writes out the files the loaded volume holds, for the tree as it
-// stood at gen.
-//
-// One volume per invocation, like everything else: a restore of a large
-// generation is a sequence of mounts, and the result says what is still
-// outstanding after each. It never quietly produces a directory that looks
-// complete — a missing object is named, counted, and turns the exit non-zero
-// (DESIGN §8.1d).
+// Restore names whatever it could not produce (DESIGN §8.1d).
 func Restore(ctx context.Context, vol volume.Volume, cat *catalog.Catalog, gen int, dest string, verify bool) (*RestoreResult, error) {
-	// As in Verify: the loaded cartridge says which volume it is, and a restore
-	// produces whatever that volume owes rather than being told in advance.
-	h, err := ReadHeader(ctx, vol)
+	h, damaged, err := identify(ctx, vol, cat)
 	if err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
 	res := &RestoreResult{Volume: h.Volume, Elsewhere: make(map[string]int)}
+	if damaged != nil {
+		res.Metadata = append(res.Metadata, Finding{Path: archiveObject, Object: archiveObject, Err: damaged})
+	}
 
 	var here []*catalog.Record
 	for _, rec := range cat.At(gen) {
 		switch {
-		case rec.IsLost():
-			res.Lost = append(res.Lost, rec.Path)
-		case rec.UsesVolume(res.Volume):
-			here = append(here, rec)
-		default:
+		case !rec.UsesVolume(res.Volume):
 			for _, v := range rec.Volumes() {
 				res.Elsewhere[v]++
 			}
-		}
-	}
-
-	byContainer := make(map[string][]*catalog.Record)
-	for _, rec := range here {
-		// Like a scrub, a restore has nothing to commit: every file goes through
-		// a temporary and a rename, so stopping between records leaves a correct
-		// subset of the tree and a re-run simply does it again. DESIGN §11.1.
-		if ctx.Err() != nil {
-			res.Stopped = true
-			break
-		}
-		switch {
-		case rec.Inside():
-			byContainer[rec.Container] = append(byContainer[rec.Container], rec)
-		case len(rec.Parts) > 0:
-			res.restoreParts(ctx, vol, rec, dest)
+		case rec.IsLost():
+			res.Lost = append(res.Lost, rec.Path)
 		default:
-			res.restoreObject(ctx, vol, rec, dest, verify)
+			here = append(here, rec)
 		}
-	}
-	// Containers are read once each, in name order so a sequential medium is
-	// read front to back rather than seeking between them.
-	names := make([]string, 0, len(byContainer))
-	for name := range byContainer {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if res.Stopped || ctx.Err() != nil {
-			res.Stopped = true
-			break
-		}
-		res.restoreContainer(ctx, vol, name, byContainer[name], dest, verify)
 	}
 
+	res.Stopped = eachObject(ctx, here,
+		func(rec *catalog.Record) { res.restoreParts(ctx, vol, rec, root) },
+		func(name string, recs []*catalog.Record) { res.restoreObject(ctx, vol, name, recs, root, verify) },
+		func(name string, recs []*catalog.Record) { res.restoreContainer(ctx, vol, name, recs, root, verify) })
 	sort.Strings(res.Lost)
 	sort.Strings(res.Incomplete)
 	return res, nil
 }
 
-func (r *RestoreResult) restoreObject(ctx context.Context, vol volume.Volume, rec *catalog.Record, dest string, verify bool) {
-	name := rec.ObjectName()
+func (r *RestoreResult) restoreObject(ctx context.Context, vol volume.Volume, name string, recs []*catalog.Record, root *os.Root, verify bool) {
 	rc, err := vol.Get(ctx, name)
 	if err != nil {
-		r.Failed = append(r.Failed, Finding{Path: rec.Path, Object: name, Err: err})
+		for _, rec := range recs {
+			r.Failed = append(r.Failed, Finding{Path: rec.Path, Object: name, Err: err})
+		}
 		return
 	}
 	defer rc.Close()
-
-	n, err := writeFile(destPath(dest, rec.Path), rec, rc, verify)
-	if err != nil {
-		r.Failed = append(r.Failed, Finding{Path: rec.Path, Object: name, Err: err})
-		return
-	}
-	r.Restored++
-	r.Bytes += n
+	r.produce(root, name, recs, rc, verify)
 }
 
-func (r *RestoreResult) restoreContainer(ctx context.Context, vol volume.Volume, name string, members []*catalog.Record, dest string, verify bool) {
-	wanted := make(map[string]*catalog.Record, len(members))
+// produce reads src once and copies the other names from the first: a tar
+// member cannot be rewound.
+func (r *RestoreResult) produce(root *os.Root, name string, recs []*catalog.Record, src io.Reader, verify bool) {
+	var first string
+	for _, rec := range recs {
+		target, err := destPath(rec.Path)
+		var n int64
+		switch {
+		case err != nil:
+		case first == "":
+			n, err = writeFile(root, target, rec, src, verify)
+		default:
+			n, err = copyFile(root, first, target, rec)
+		}
+		if err != nil {
+			r.Failed = append(r.Failed, Finding{Path: rec.Path, Object: name, Err: err})
+			continue
+		}
+		if first == "" {
+			first = target
+		}
+		r.Restored++
+		r.Bytes += n
+	}
+}
+
+func (r *RestoreResult) restoreContainer(ctx context.Context, vol volume.Volume, name string, members []*catalog.Record, root *os.Root, verify bool) {
+	wanted := make(map[string][]*catalog.Record, len(members))
 	for _, m := range members {
-		wanted[m.ObjectName()] = m
+		wanted[m.Object] = append(wanted[m.Object], m)
+	}
+	failAll := func(err error) {
+		for _, recs := range wanted {
+			for _, m := range recs {
+				r.Failed = append(r.Failed, Finding{Path: m.Path, Object: name, Err: err})
+			}
+		}
 	}
 
 	rc, err := vol.Get(ctx, name)
 	if err != nil {
-		for _, m := range members {
-			r.Failed = append(r.Failed, Finding{Path: m.Path, Object: name, Err: err})
-		}
+		failAll(err)
 		return
 	}
 	defer rc.Close()
@@ -163,54 +145,63 @@ func (r *RestoreResult) restoreContainer(ctx context.Context, vol volume.Volume,
 			break
 		}
 		if err != nil {
-			for _, m := range wanted {
-				r.Failed = append(r.Failed, Finding{Path: m.Path, Object: name, Err: err})
-			}
+			failAll(err)
 			return
 		}
-		rec, ok := wanted[hdr.Name]
-		if !ok {
+		recs, ok := wanted[hdr.Name]
+		if !ok || hdr.Typeflag != tar.TypeReg {
 			continue
 		}
 		delete(wanted, hdr.Name)
-		n, err := writeFile(destPath(dest, rec.Path), rec, tr, verify)
-		if err != nil {
-			r.Failed = append(r.Failed, Finding{Path: rec.Path, Object: name, Err: err})
-			continue
-		}
-		r.Restored++
-		r.Bytes += n
+		r.produce(root, name, recs, tr, verify)
 	}
-	// Anything still wanted was not in the container the catalog said held it.
-	for _, m := range wanted {
-		r.Failed = append(r.Failed, Finding{
-			Path: m.Path, Object: name,
-			Err: fmt.Errorf("container does not hold member %q", m.ObjectName()),
-		})
+	for _, recs := range wanted {
+		for _, m := range recs {
+			r.Failed = append(r.Failed, Finding{
+				Path: m.Path, Object: name,
+				Err: fmt.Errorf("container does not hold member %q", m.Object),
+			})
+		}
 	}
 }
 
-// restoreParts writes the fragments of a split file that live on this volume,
-// into the right offsets of a partial file.
-func (r *RestoreResult) restoreParts(ctx context.Context, vol volume.Volume, rec *catalog.Record, dest string) {
-	target := destPath(dest, rec.Path)
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		r.Failed = append(r.Failed, Finding{Path: rec.Path, Err: err})
-		return
+func copyFile(root *os.Root, from, target string, rec *catalog.Record) (int64, error) {
+	src, err := root.Open(from)
+	if err != nil {
+		return 0, err
 	}
-	partial := target + PartialSuffix
+	defer src.Close()
+	return writeFile(root, target, rec, src, false)
+}
 
-	f, err := os.OpenFile(partial, os.O_RDWR|os.O_CREATE, 0o644)
+func (r *RestoreResult) restoreParts(ctx context.Context, vol volume.Volume, rec *catalog.Record, root *os.Root) {
+	target, err := destPath(rec.Path)
 	if err != nil {
 		r.Failed = append(r.Failed, Finding{Path: rec.Path, Err: err})
 		return
 	}
-	closed := false
-	defer func() {
-		if !closed {
-			f.Close()
+	if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		r.Failed = append(r.Failed, Finding{Path: rec.Path, Err: err})
+		return
+	}
+	partial := plan.FitName(target, PartialSuffix)
+	if _, err := root.Lstat(partial); errors.Is(err, fs.ErrNotExist) {
+		if done, err := root.Open(target); err == nil {
+			err = complete(done, rec)
+			done.Close()
+			if err == nil {
+				r.Restored++
+				return
+			}
 		}
-	}()
+	}
+
+	f, err := root.OpenFile(partial, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		r.Failed = append(r.Failed, Finding{Path: rec.Path, Err: err})
+		return
+	}
+	defer f.Close()
 	if err := f.Truncate(rec.Size); err != nil {
 		r.Failed = append(r.Failed, Finding{Path: rec.Path, Err: err})
 		return
@@ -227,29 +218,25 @@ func (r *RestoreResult) restoreParts(ctx context.Context, vol volume.Volume, rec
 			r.Failed = append(r.Failed, Finding{Path: rec.Path, Object: p.Object, Err: err})
 			continue
 		}
-		h := scan.NewHasher(p.Length)
-		n, err := io.Copy(io.NewOffsetWriter(f, p.Offset), io.TeeReader(rc, h))
+		_, full, err := digest(io.TeeReader(rc, io.NewOffsetWriter(f, p.Offset)), p.Length)
 		rc.Close()
 		if err != nil {
 			r.Failed = append(r.Failed, Finding{Path: rec.Path, Object: p.Object, Err: err})
 			continue
 		}
-		if _, full, err := h.Sums(); err != nil || (p.Hash != "" && full != p.Hash) {
+		if full != p.Hash {
 			r.Failed = append(r.Failed, Finding{
 				Path: rec.Path, Object: p.Object,
 				Err: errors.New("fragment did not read back as recorded"),
 			})
 			continue
 		}
-		got += n
+		got += p.Length
 	}
 
 	r.Bytes += got
 
-	// Completion cannot be judged from what this invocation wrote: the other
-	// fragments were laid into the same file on earlier mounts, days ago. The
-	// partial is checked against every part's digest instead, which settles
-	// both "is it all here" and "is it all right" in one pass.
+	// judged from the partial, not from this mount: the other fragments landed days ago
 	if err := complete(f, rec); err != nil {
 		r.Incomplete = append(r.Incomplete, rec.Path)
 		return
@@ -258,30 +245,18 @@ func (r *RestoreResult) restoreParts(ctx context.Context, vol volume.Volume, rec
 		r.Failed = append(r.Failed, Finding{Path: rec.Path, Err: err})
 		return
 	}
-	closed = true
-	// Every fragment is in and reads back as recorded. Only now does it get its
-	// real name.
-	if err := os.Rename(partial, target); err != nil {
+	if err := root.Rename(partial, target); err != nil {
 		r.Failed = append(r.Failed, Finding{Path: rec.Path, Err: err})
 		return
 	}
-	applyMeta(target, rec)
+	applyMeta(root, target, rec)
 	r.Restored++
 }
 
-// complete reports whether every fragment of a split file is present in the
-// partial and matches the digest recorded for it.
 func complete(f *os.File, rec *catalog.Record) error {
 	var covered int64
 	for _, p := range rec.Parts {
-		if p.Hash == "" {
-			return fmt.Errorf("fragment at %d has no recorded digest", p.Offset)
-		}
-		h := scan.NewHasher(p.Length)
-		if _, err := io.Copy(h, io.NewSectionReader(f, p.Offset, p.Length)); err != nil {
-			return err
-		}
-		_, full, err := h.Sums()
+		_, full, err := digest(io.NewSectionReader(f, p.Offset, p.Length), p.Length)
 		if err != nil {
 			return err
 		}
@@ -296,20 +271,16 @@ func complete(f *os.File, rec *catalog.Record) error {
 	return nil
 }
 
-// writeFile materialises one restored file, checking it against its recorded
-// digest on the way past.
-//
-// It writes to a temporary name and renames, so an interrupted restore never
-// leaves a short file under the real name for someone to trust.
-func writeFile(target string, rec *catalog.Record, src io.Reader, verify bool) (int64, error) {
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+func writeFile(root *os.Root, target string, rec *catalog.Record, src io.Reader, verify bool) (int64, error) {
+	if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return 0, err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".kura-restore-*")
+	tmpName := filepath.Join(filepath.Dir(target), ".kura-restore-"+rand.Text())
+	tmp, err := root.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return 0, err
 	}
-	defer os.Remove(tmp.Name())
+	defer root.Remove(tmpName)
 
 	var w io.Writer = tmp
 	h := scan.NewHasher(rec.Size)
@@ -332,32 +303,30 @@ func writeFile(target string, rec *catalog.Record, src io.Reader, verify bool) (
 		if err != nil {
 			return 0, err
 		}
-		if rec.FullHash != "" && full != rec.FullHash {
+		if full != rec.FullHash {
 			return 0, errors.New("digest mismatch: the restored bytes are not what was written")
 		}
 	}
-	if err := os.Rename(tmp.Name(), target); err != nil {
+	if err := root.Rename(tmpName, target); err != nil {
 		return 0, err
 	}
-	applyMeta(target, rec)
+	applyMeta(root, target, rec)
 	return n, nil
 }
 
-// applyMeta restores what the catalog remembers about a file. Failures here are
-// deliberately not fatal: wrong permissions on a recovered file are a nuisance,
-// missing content is a disaster, and conflating them helps nobody.
-func applyMeta(target string, rec *catalog.Record) {
-	if rec.Mode != 0 {
-		os.Chmod(target, os.FileMode(rec.Mode).Perm())
-	}
-	if rec.ModTime != 0 {
-		t := time.Unix(rec.ModTime, 0)
-		os.Chtimes(target, t, t)
-	}
+// applyMeta ignores errors: failing a file whose content is right helps nobody.
+func applyMeta(root *os.Root, target string, rec *catalog.Record) {
+	root.Chmod(target, os.FileMode(rec.Mode).Perm())
+	t := time.Unix(rec.ModTime, 0)
+	root.Chtimes(target, t, t)
 }
 
-// destPath maps a catalog path into the restore directory. The archive stores
-// absolute paths, so they are rebased rather than followed.
-func destPath(dest, p string) string {
-	return filepath.Join(dest, filepath.FromSlash(strings.TrimLeft(p, "/")))
+// destPath refuses rather than cleans a path that escapes dest: a cleaned name
+// is not the file the record claims.
+func destPath(p string) (string, error) {
+	rel := filepath.FromSlash(strings.TrimLeft(p, "/"))
+	if !filepath.IsLocal(rel) || filepath.Clean(rel) == "." {
+		return "", fmt.Errorf("the catalog calls this file %q, which is not under the destination; refusing to write above it", p)
+	}
+	return filepath.Clean(rel), nil
 }

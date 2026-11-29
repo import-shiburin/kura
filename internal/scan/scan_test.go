@@ -12,13 +12,21 @@ import (
 
 func noErr(string, error) {}
 
-func catalogOf(recs ...*catalog.Record) *catalog.Catalog {
-	c := catalog.New()
-	c.Add(recs...)
-	return c
+func digests(t *testing.T, path string) (sampled, full string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sampled, err = SampleHash(path, info.Size()); err != nil {
+		t.Fatal(err)
+	}
+	if full, err = FullHash(path); err != nil {
+		t.Fatal(err)
+	}
+	return sampled, full
 }
 
-// writeTree materialises a set of paths with deterministic content.
 func writeTree(t *testing.T, root string, spec map[string]int) {
 	t.Helper()
 	for rel, size := range spec {
@@ -89,7 +97,6 @@ func TestDedupeRoots(t *testing.T) {
 			wantDropped: 1,
 		},
 		{
-			// A sibling sharing a name prefix must not be mistaken for a child.
 			name:     "prefix siblings are not nested",
 			in:       []string{"/storage", "/storage2"},
 			wantKept: []string{"/storage", "/storage2"},
@@ -123,9 +130,7 @@ func TestDedupeRoots(t *testing.T) {
 	}
 }
 
-// TestWalkOverlappingRootsCountsOnce is the bug this guards: scanning a parent
-// and its child together used to walk the child twice, which would write the
-// same files to two volumes and duplicate their catalog entries.
+// a parent and its child as roots walked the child twice, onto two volumes
 func TestWalkOverlappingRootsCountsOnce(t *testing.T) {
 	root := t.TempDir()
 	writeTree(t, root, map[string]int{
@@ -133,7 +138,7 @@ func TestWalkOverlappingRootsCountsOnce(t *testing.T) {
 		"Music/b.flac":   2000,
 		"Movie/film.mkv": 4000,
 	})
-	ex := NewExcluder(nil, true)
+	ex := NewExcluder(nil)
 
 	only, _, err := Walk([]Root{{Scan: root}}, ex, noErr)
 	if err != nil {
@@ -172,7 +177,7 @@ func TestWalkSymlinkedRootsCollapse(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	files, stats, err := Walk([]Root{{Scan: real}, {Scan: link}}, NewExcluder(nil, true), noErr)
+	files, stats, err := Walk([]Root{{Scan: real}, {Scan: link}}, NewExcluder(nil), noErr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +197,7 @@ func TestWalkRecordsSymlinksWithoutFollowing(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	files, stats, err := Walk([]Root{{Scan: root}}, NewExcluder(nil, true), noErr)
+	files, stats, err := Walk([]Root{{Scan: root}}, NewExcluder(nil), noErr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,10 +213,7 @@ func TestWalkRecordsSymlinksWithoutFollowing(t *testing.T) {
 			link = f
 		}
 	}
-	if link == nil || link.Link != root {
-		t.Errorf("symlink target not recorded: %+v", link)
-	}
-	if link.IsRegular() {
+	if link == nil || link.IsRegular() {
 		t.Error("a symlink must not be treated as data to write")
 	}
 }
@@ -223,7 +225,7 @@ func TestWalkDetectsHardlinks(t *testing.T) {
 		t.Skipf("hardlinks unavailable: %v", err)
 	}
 
-	files, stats, err := Walk([]Root{{Scan: root}}, NewExcluder(nil, true), noErr)
+	files, stats, err := Walk([]Root{{Scan: root}}, NewExcluder(nil), noErr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +248,7 @@ func TestWalkDetectsHardlinks(t *testing.T) {
 }
 
 func TestExcluder(t *testing.T) {
-	ex := NewExcluder([]string{
+	ex := NewExcluder(append([]string{
 		"/storage/Archive",
 		"/storage/Events & Performances",
 		"/storage/*/cache",
@@ -254,7 +256,7 @@ func TestExcluder(t *testing.T) {
 		"*.partial",
 		"# a comment",
 		"",
-	}, true)
+	}, VCSPatterns...))
 
 	excluded := []string{
 		"/storage/Archive",
@@ -284,6 +286,26 @@ func TestExcluder(t *testing.T) {
 	}
 }
 
+// "!keep" excluded what it meant to keep, and "a/b" and "[abc" matched nothing, all silently
+func TestAnExcludeFileThatCannotMeanWhatItSaysIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "media.exclude")
+	good := "# regenerable\n\n*.tmp\n/storage/Archive\n/storage/*/cache\n"
+	if err := os.WriteFile(path, []byte(good), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := LoadPatterns(path); err != nil || len(p) != 5 {
+		t.Fatalf("a valid file: %q, %v", p, err)
+	}
+	for _, bad := range []string{"!/data/cache/keep", "cache/", "**/node_modules", "/storage/[abc", "[abc"} {
+		if err := os.WriteFile(path, []byte(good+bad+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadPatterns(path); err == nil || !strings.Contains(err.Error(), ":6:") {
+			t.Errorf("%q: %v, want a refusal naming line 6", bad, err)
+		}
+	}
+}
+
 func TestParseRoot(t *testing.T) {
 	cases := []struct {
 		in       string
@@ -297,6 +319,10 @@ func TestParseRoot(t *testing.T) {
 		{in: " /a = /b ", wantScan: "/a", wantAs: "/b"},
 		{in: "", wantErr: true},
 		{in: "/storage=", wantErr: true},
+		// a relative root went into the catalog relative
+		{in: "src", wantErr: true},
+		{in: "./storage", wantErr: true},
+		{in: "/snap=storage", wantErr: true},
 	}
 	for _, c := range cases {
 		got, err := ParseRoot(c.in)
@@ -316,23 +342,24 @@ func TestParseRoot(t *testing.T) {
 	}
 }
 
-func TestCanonicalRoots(t *testing.T) {
-	got := CanonicalRoots([]Root{
-		{Scan: "/storage/.zfs/snapshot/x", As: "/storage"},
-		{Scan: "/storage_ssd"},
-	})
-	want := []string{"/storage", "/storage_ssd"}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("CanonicalRoots[%d] = %q, want %q", i, got[i], want[i])
+// gluing the prefix on gave /storageetc/passwd for a root of /, and a double slash for As "/"
+func TestRewriteKeepsTheSeparatorAtTheFilesystemRoot(t *testing.T) {
+	for _, c := range []struct {
+		root Root
+		path string
+		want string
+	}{
+		{Root{Scan: "/", As: "/storage"}, "/etc/passwd", "/storage/etc/passwd"},
+		{Root{Scan: "/snap", As: "/"}, "/snap/etc/passwd", "/etc/passwd"},
+		{Root{Scan: "/snap", As: "/storage"}, "/snap", "/storage"},
+		{Root{Scan: "/snap", As: "/storage"}, "/snap/a/b", "/storage/a/b"},
+	} {
+		if got := c.root.rewrite(c.path); got != c.want {
+			t.Errorf("%+v.rewrite(%q) = %q, want %q", c.root, c.path, got, c.want)
 		}
 	}
 }
 
-// TestSnapshotPathsAreRecordedCanonically is what makes a snapshot-based backup
-// viable at all. A ZFS snapshot lives under .zfs/snapshot/<label> and the label
-// changes every cycle; scanning it as-is would give every file a new path, so
-// every cycle would look like a first backup and rewrite the whole archive.
 func TestSnapshotPathsAreRecordedCanonically(t *testing.T) {
 	base := t.TempDir()
 	live := filepath.Join(base, "storage")
@@ -342,7 +369,7 @@ func TestSnapshotPathsAreRecordedCanonically(t *testing.T) {
 		"Docs/spec.md":   1024,
 	})
 
-	files, _, err := Walk([]Root{{Scan: snap, As: live}}, NewExcluder(nil, true), noErr)
+	files, _, err := Walk([]Root{{Scan: snap, As: live}}, NewExcluder(nil), noErr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,15 +390,12 @@ func TestSnapshotPathsAreRecordedCanonically(t *testing.T) {
 		if f.OpenPath() != f.Real {
 			t.Errorf("OpenPath should read from the snapshot, got %q", f.OpenPath())
 		}
-		// The rewritten path must still resolve to a readable file.
 		if _, err := os.Stat(f.OpenPath()); err != nil {
 			t.Errorf("OpenPath is not readable: %v", err)
 		}
 	}
 }
 
-// TestTwoSnapshotsInARowAreNotAllNew is the payoff: consecutive cycles read
-// from differently-named snapshots and still see an unchanged tree.
 func TestTwoSnapshotsInARowAreNotAllNew(t *testing.T) {
 	base := t.TempDir()
 	live := filepath.Join(base, "storage")
@@ -383,7 +407,7 @@ func TestTwoSnapshotsInARowAreNotAllNew(t *testing.T) {
 	scanSnapshot := func(label string) []*File {
 		snap := filepath.Join(base, "storage/.zfs/snapshot", label)
 		writeTree(t, snap, spec)
-		files, _, err := Walk([]Root{{Scan: snap, As: live}}, NewExcluder(nil, true), noErr)
+		files, _, err := Walk([]Root{{Scan: snap, As: live}}, NewExcluder(nil), noErr)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -392,7 +416,7 @@ func TestTwoSnapshotsInARowAreNotAllNew(t *testing.T) {
 
 	first := scanSnapshot("auto-2026-07-01")
 
-	// Stand in for the writer: record what the first cycle put on media.
+	// as the writer records the first cycle
 	var recs []*catalog.Record
 	for _, f := range first {
 		h, err := SampleHash(f.OpenPath(), f.Size)
@@ -404,11 +428,10 @@ func TestTwoSnapshotsInARowAreNotAllNew(t *testing.T) {
 			Hash: h, HashKind: catalog.HashKindSample, Volume: "LTO001", Gen: 1,
 		})
 	}
-	cat := catalogOf(recs...)
+	cat := catalog.New(recs...)
 
-	// A different snapshot of identical content, as the next cycle would see.
 	second := scanSnapshot("auto-2026-09-02")
-	d := Diff(second, cat, Options{Match: MatchFull, Jobs: 2, IgnoreInode: true}, noErr)
+	d := Diff(second, cat, Options{IgnoreInode: true}, noErr)
 
 	if len(d.New) != 0 {
 		t.Errorf("a new snapshot of unchanged content produced %d new files: %v", len(d.New), pathsOf(d.New))
@@ -419,16 +442,13 @@ func TestTwoSnapshotsInARowAreNotAllNew(t *testing.T) {
 	if d.WriteBytes() != 0 {
 		t.Errorf("an unchanged tree must write nothing, got %d bytes", d.WriteBytes())
 	}
-	// The files were recreated, so ctime moved and each one had to be verified
-	// rather than blindly rewritten. That is the suspect path doing its job.
+	// recreated files have a new ctime, so each was verified rather than rewritten
 	if d.UnchangedFiles+d.CaughtByCTime != 2 {
 		t.Errorf("expected both files accounted for, got %d unchanged / %d caught",
 			d.UnchangedFiles, d.CaughtByCTime)
 	}
 }
 
-// TestSnapshotExclusionsMatchCanonicalPaths keeps one exclude file working
-// regardless of which snapshot is being read.
 func TestSnapshotExclusionsMatchCanonicalPaths(t *testing.T) {
 	base := t.TempDir()
 	live := filepath.Join(base, "storage")
@@ -439,8 +459,7 @@ func TestSnapshotExclusionsMatchCanonicalPaths(t *testing.T) {
 		"Archive/deep/x.z": 512,
 	})
 
-	// Written against the live path, as an operator would.
-	ex := NewExcluder([]string{live + "/Archive"}, true)
+	ex := NewExcluder([]string{live + "/Archive"})
 	files, stats, err := Walk([]Root{{Scan: snap, As: live}}, ex, noErr)
 	if err != nil {
 		t.Fatal(err)

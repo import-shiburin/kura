@@ -1,21 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic source trees for the e2e suite.
-
-Two properties matter and neither is negotiable.
-
-Deterministic: the same seed produces byte-identical files, so a digest
-recorded in one scenario means something in the next one, and a failure
-reproduces instead of being chased.
-
-Shaped like the real archive: the bucket sizes straddle the 1 MB tar
-threshold, because that threshold is the decision the whole on-media layout
-rests on (CLAUDE.md, "File size distribution"). A tree of uniformly sized
-files would exercise one side of it and report success.
-
-The absolute sizes are scaled down — a VM cartridge is megabytes, not
-terabytes — but the *shape* is kept: many files holding almost no bytes, and a
-few files holding almost all of them.
-"""
+"""Deterministic source trees for the e2e suite, shaped like the real archive (CLAUDE.md)."""
 
 import argparse
 import hashlib
@@ -23,22 +7,25 @@ import json
 import os
 import random
 import sys
+import tarfile
 
-# Byte ranges per bucket. The names below and above 1 MB are what the scenarios
-# reason about, so they are worth reading as a pair: tiny+small go into tar
-# containers, medium+large are addressed individually.
+# tiny and small are tarred, medium and large are not; small's top 48 KiB too, the threshold being 10^6 B
 BUCKETS = {
-    "tiny": (1, 1023),  # < 1 KiB      — 17% of real files, 0.0% of real bytes
-    "small": (1024, 1048575),  # 1 KiB – 1 MiB — 70% of files, 0.4% of bytes
-    "medium": (1048576, 8 * 1024 * 1024),  # above the tar threshold
+    "tiny": (1, 1023),
+    "small": (1024, 1048575),
+    "medium": (1048576, 8 * 1024 * 1024),
     "large": (32 * 1024 * 1024, 64 * 1024 * 1024),  # forces splits and volume turnover
 }
 
-CHUNK = 1 << 20
+CHUNK = 1 << 20  # part of every seed's bytes: changing it changes them
+
+# picked by index rather than drawn from the generator, so every seed's bytes stay what they were
+MODES = (0o644, 0o600, 0o640, 0o755, 0o444)
+EPOCH = 1_500_000_000
+STEP = 86_399  # a day less a second, so the date and the time of day both vary
 
 
 def parse_spec(spec):
-    """"tiny=200,small=50" -> {"tiny": 200, "small": 50}."""
     out = {}
     for part in spec.split(","):
         part = part.strip()
@@ -52,35 +39,23 @@ def parse_spec(spec):
 
 
 def write_file(path, size, rng):
-    """Write `size` deterministic bytes.
-
-    Chunked because a large bucket file is tens of megabytes and materialising
-    that as one bytes object costs more memory than the test VM has to spare.
-    """
-    h = hashlib.sha256()
     with open(path, "wb") as f:
         left = size
         while left:
             n = min(left, CHUNK)
-            buf = rng.randbytes(n)
-            f.write(buf)
-            h.update(buf)
+            f.write(rng.randbytes(n))
             left -= n
-    return h.hexdigest()
 
 
-def layout(rng, index):
-    """A nested path, so grouping and -max-group have a real tree to work on."""
+def layout(index):
     return os.path.join(f"d{index // 64:03d}", f"s{index // 8 % 8:02d}")
 
 
 def cmd_gen(args):
-    root = args.root
     rng = random.Random(args.seed)
     spec = parse_spec(args.spec)
 
-    os.makedirs(root, exist_ok=True)
-    manifest = []
+    os.makedirs(args.root, exist_ok=True)
     total = 0
     index = 0
 
@@ -88,32 +63,18 @@ def cmd_gen(args):
         lo, hi = BUCKETS[bucket]
         for i in range(spec[bucket]):
             size = rng.randint(lo, hi)
-            rel = os.path.join(layout(rng, index), f"{bucket}-{i:05d}.bin")
-            path = os.path.join(root, rel)
+            path = os.path.join(args.root, layout(index), f"{bucket}-{i:05d}.bin")
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            digest = write_file(path, size, rng)
-            manifest.append({"path": rel, "size": size, "sha256": digest})
+            write_file(path, size, rng)
+            os.chmod(path, MODES[index % len(MODES)])
+            os.utime(path, (EPOCH + index * STEP, EPOCH + index * STEP))
             total += size
             index += 1
 
-    if args.max_bytes and total > args.max_bytes:
-        sys.exit(f"mktree: generated {total} bytes, over the --max-bytes cap of {args.max_bytes}")
-
-    if args.manifest:
-        with open(args.manifest, "w") as f:
-            json.dump(manifest, f, indent=1, sort_keys=True)
-
-    print(f"files={len(manifest)} bytes={total}")
+    print(f"files={index} bytes={total}")
 
 
 def cmd_mutate(args):
-    """Change the tree the way a real one changes between cycles.
-
-    Modify, delete and add, rather than only add: a backup that is only ever
-    tested against growth never exercises deletion records, and deletion is
-    where change detection has historically gone wrong here (see
-    TestDeletionAfterRewriteStaysDeleted).
-    """
     root = args.root
     rng = random.Random(args.seed)
 
@@ -130,17 +91,10 @@ def cmd_mutate(args):
     modified, deleted, added = [], [], []
 
     for path in picked[: args.modify]:
-        # Rewrite in place at the same length. Same size, new content is the
-        # case that catches a change detector trusting size alone.
         st = os.stat(path)
-        write_file(path, st.st_size, rng)
+        write_file(path, st.st_size, rng)  # same size: a check on size alone misses it
         if args.preserve_mtime:
-            # Same size, same mtime, different bytes: the only remaining
-            # signal is ctime, which is why DESIGN §6 refuses to trust mtime
-            # on its own. Restoring mtime at nanosecond precision leaves ctime
-            # as the sole difference, on a real filesystem rather than a
-            # simulated one.
-            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))  # leaves ctime the only signal (DESIGN §6)
         modified.append(os.path.relpath(path, root))
 
     for path in picked[args.modify : args.modify + args.delete]:
@@ -159,7 +113,6 @@ def cmd_mutate(args):
 
 
 def cmd_manifest(args):
-    """Digest a tree, so two trees can be compared by content alone."""
     out = []
     for dirpath, _, names in os.walk(args.root):
         for n in sorted(names):
@@ -171,11 +124,14 @@ def cmd_manifest(args):
                     if not buf:
                         break
                     h.update(buf)
+            st = os.stat(path)
             out.append(
                 {
                     "path": os.path.relpath(path, args.root),
-                    "size": os.path.getsize(path),
+                    "size": st.st_size,
                     "sha256": h.hexdigest(),
+                    "mode": oct(st.st_mode & 0o7777),
+                    "mtime": st.st_mtime_ns // 10**9,  # kura records whole seconds (DESIGN §6)
                 }
             )
     out.sort(key=lambda e: e["path"])
@@ -183,33 +139,8 @@ def cmd_manifest(args):
     sys.stdout.write("\n")
 
 
-def cmd_corrupt(args):
-    """Flip one byte inside a file on the medium.
-
-    The point is not the flip; it is that verify must attribute the damage to
-    the one file it destroyed rather than condemning the whole container.
-    """
-    with open(args.path, "r+b") as f:
-        f.seek(args.offset)
-        b = f.read(1)
-        if not b:
-            sys.exit(f"mktree: offset {args.offset} is past the end of {args.path}")
-        f.seek(args.offset)
-        f.write(bytes([b[0] ^ 0xFF]))
-    print(f"flipped byte {args.offset} of {args.path}")
-
-
 def cmd_corrupt_member(args):
-    """Flip a byte inside one member's data in a tar container.
-
-    Exact rather than "somewhere in the file": a random offset in a tar lands
-    in a header or in padding often enough that the test would sometimes prove
-    a different thing than it claims. tarfile knows where each member's bytes
-    start, so the damage can be aimed at one file and the assertion can name
-    it.
-    """
-    import tarfile
-
+    """Flip a byte in the biggest member's data, never in a header or padding, and print its name."""
     with tarfile.open(args.path) as tf:
         members = [m for m in tf.getmembers() if m.isfile() and m.size > 16]
         if not members:
@@ -226,29 +157,6 @@ def cmd_corrupt_member(args):
     print(target.name)
 
 
-def cmd_fill(args):
-    """Consume free space on a mounted cartridge, leaving a known margin.
-
-    This is how a scenario arranges "the medium is nearly full" without first
-    writing a realistic amount of data into it.
-    """
-    st = os.statvfs(args.mount)
-    free = st.f_bavail * st.f_frsize
-    target = max(free - args.leave, 0)
-    path = os.path.join(args.mount, ".ballast")
-    written = 0
-    with open(path, "wb") as f:
-        buf = b"\0" * CHUNK
-        while written + CHUNK <= target:
-            f.write(buf)
-            written += CHUNK
-        f.write(b"\0" * (target - written))
-        written = target
-        f.flush()
-        os.fsync(f.fileno())
-    print(f"ballast={written} left={args.leave}")
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -257,8 +165,6 @@ def main():
     g.add_argument("root")
     g.add_argument("--seed", type=int, default=1)
     g.add_argument("--spec", default="tiny=120,small=60,medium=6,large=1")
-    g.add_argument("--manifest")
-    g.add_argument("--max-bytes", type=int, default=0)
     g.set_defaults(func=cmd_gen)
 
     m = sub.add_parser("mutate", help="change a tree between cycles")
@@ -279,19 +185,9 @@ def main():
     n.add_argument("root")
     n.set_defaults(func=cmd_manifest)
 
-    c = sub.add_parser("corrupt", help="flip one byte in a file")
-    c.add_argument("path")
-    c.add_argument("--offset", type=int, required=True)
-    c.set_defaults(func=cmd_corrupt)
-
     cm = sub.add_parser("corrupt-member", help="flip a byte inside one tar member")
     cm.add_argument("path")
     cm.set_defaults(func=cmd_corrupt_member)
-
-    f = sub.add_parser("fill", help="eat free space on a mount")
-    f.add_argument("mount")
-    f.add_argument("--leave", type=int, required=True)
-    f.set_defaults(func=cmd_fill)
 
     args = ap.parse_args()
     args.func(args)

@@ -9,9 +9,6 @@ import (
 	"kura/internal/catalog"
 )
 
-// rewriteKeepingMtime rewrites a file's contents and puts its mtime back, which
-// is what package managers, archive extraction, rsync -t and torrent clients
-// routinely do. Size is preserved so that check cannot save us either.
 func rewriteKeepingMtime(t *testing.T, path string, content []byte) {
 	t.Helper()
 	info, err := os.Stat(path)
@@ -29,7 +26,7 @@ func rewriteKeepingMtime(t *testing.T, path string, content []byte) {
 
 func statOf(t *testing.T, path string) *File {
 	t.Helper()
-	files, _, err := Walk([]Root{{Scan: filepath.Dir(path)}}, NewExcluder(nil, true), noErr)
+	files, _, err := Walk([]Root{{Scan: filepath.Dir(path)}}, NewExcluder(nil), noErr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,10 +39,7 @@ func statOf(t *testing.T, path string) *File {
 	return nil
 }
 
-// TestCTimeCatchesContentChangeUnderRestoredMtime is the failure an mtime-only
-// check cannot see: the file really changed, but size and mtime are identical,
-// so it would be called unchanged and never backed up again. The loss is only
-// discovered at restore time.
+// an edit at the same size behind a restored mtime, which an mtime-only check never backs up again
 func TestCTimeCatchesContentChangeUnderRestoredMtime(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.bin")
@@ -73,7 +67,6 @@ func TestCTimeCatchesContentChangeUnderRestoredMtime(t *testing.T) {
 		Volume: "LTO001", Gen: 1,
 	}
 
-	// Same length, different bytes, mtime restored.
 	time.Sleep(10 * time.Millisecond)
 	tampered := make([]byte, len(original))
 	copy(tampered, original)
@@ -89,8 +82,7 @@ func TestCTimeCatchesContentChangeUnderRestoredMtime(t *testing.T) {
 		t.Skip("filesystem did not advance ctime; nothing to detect here")
 	}
 
-	// With the corroborating checks on, the change is caught.
-	d := Diff([]*File{after}, catalogOf(rec), Options{Match: MatchFull, Jobs: 1}, noErr)
+	d := Diff([]*File{after}, catalog.New(rec), Options{}, noErr)
 	if d.Suspect != 1 {
 		t.Errorf("expected the ctime mismatch to flag the file, got %d suspects", d.Suspect)
 	}
@@ -104,19 +96,14 @@ func TestCTimeCatchesContentChangeUnderRestoredMtime(t *testing.T) {
 		t.Error("the tampered file must not count as unchanged")
 	}
 
-	// And with them off, it is silently missed. This is the bug being guarded.
-	loose := Diff([]*File{after}, catalogOf(rec),
-		Options{Match: MatchFull, Jobs: 1, IgnoreCTime: true, IgnoreInode: true}, noErr)
+	loose := Diff([]*File{after}, catalog.New(rec),
+		Options{IgnoreCTime: true, IgnoreInode: true}, noErr)
 	if loose.UnchangedFiles != 1 || len(loose.Modified) != 0 {
 		t.Errorf("expected -ignore-ctime to miss the change (documenting the risk), got %d unchanged / %d modified",
 			loose.UnchangedFiles, len(loose.Modified))
 	}
 }
 
-// TestCTimeChangeWithoutContentChangeIsNotRewritten is the other half, and the
-// reason a ctime mismatch triggers a read rather than a rewrite. A chmod sweep
-// bumps ctime on every file; treating that as "modified" the way a disk-backed
-// tool can afford to would rewrite the whole archive to media.
 func TestCTimeChangeWithoutContentChangeIsNotRewritten(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "untouched.bin")
@@ -149,7 +136,7 @@ func TestCTimeChangeWithoutContentChangeIsNotRewritten(t *testing.T) {
 		t.Skip("chmod did not advance ctime here")
 	}
 
-	d := Diff([]*File{after}, catalogOf(rec), Options{Match: MatchFull, Jobs: 1}, noErr)
+	d := Diff([]*File{after}, catalog.New(rec), Options{}, noErr)
 
 	if d.Suspect != 1 {
 		t.Errorf("the chmod should have made the file suspect, got %d", d.Suspect)
@@ -171,8 +158,16 @@ func TestCTimeChangeWithoutContentChangeIsNotRewritten(t *testing.T) {
 	}
 }
 
-// TestUnverifiableSuspectIsRewritten covers the conservative fallback: a record
-// with no stored digest cannot be checked, so the safe answer is to write it.
+func TestAnInodeChangeIsSuspectWhenCtimeIsIgnored(t *testing.T) {
+	rec := &catalog.Record{Path: "/storage/x", Size: 100, ModTime: 5, CTime: 10, Inode: 42, Volume: "LTO001", Gen: 1}
+	f := &File{Path: "/storage/x", Size: 100, ModTime: 5, CTime: 99, Ino: 43, Mode: 0o644}
+
+	d := Diff([]*File{f}, catalog.New(rec), Options{IgnoreCTime: true}, noErr)
+	if d.Suspect != 1 {
+		t.Errorf("a new inode under -ignore-ctime gave %d suspects, want 1", d.Suspect)
+	}
+}
+
 func TestUnverifiableSuspectIsRewritten(t *testing.T) {
 	rec := &catalog.Record{
 		Path: "/storage/x", Size: 100, ModTime: 5, CTime: 10, Inode: 42,
@@ -180,29 +175,13 @@ func TestUnverifiableSuspectIsRewritten(t *testing.T) {
 	}
 	f := &File{Path: "/storage/x", Size: 100, ModTime: 5, CTime: 99, Ino: 42, Mode: 0o644}
 
-	d := Diff([]*File{f}, catalogOf(rec), Options{Match: MatchFull, Jobs: 1}, noErr)
+	d := Diff([]*File{f}, catalog.New(rec), Options{}, noErr)
 
 	if d.Unverifiable != 1 {
 		t.Errorf("expected 1 unverifiable suspect, got %d", d.Unverifiable)
 	}
 	if len(d.Modified) != 1 {
 		t.Errorf("an unverifiable suspect must be rewritten, got %d modified", len(d.Modified))
-	}
-}
-
-// TestOldCatalogsDegradeToMtime keeps catalogs written before these fields
-// existed usable: a zero ctime means "unknown", not "mismatch".
-func TestOldCatalogsDegradeToMtime(t *testing.T) {
-	rec := &catalog.Record{Path: "/storage/x", Size: 100, ModTime: 5, Volume: "LTO001", Gen: 1} // no ctime/inode
-	f := &File{Path: "/storage/x", Size: 100, ModTime: 5, CTime: 12345, Ino: 42, Mode: 0o644}
-
-	d := Diff([]*File{f}, catalogOf(rec), Options{Match: MatchFull, Jobs: 1}, noErr)
-
-	if d.Suspect != 0 {
-		t.Errorf("a record with no recorded ctime must not be suspect, got %d", d.Suspect)
-	}
-	if d.UnchangedFiles != 1 {
-		t.Errorf("expected the file to settle as unchanged on mtime alone, got %d", d.UnchangedFiles)
 	}
 }
 

@@ -1,14 +1,3 @@
-# The harness testing itself.
-#
-# Every other scenario assumes cartridges appear where the base module says
-# they do, that kura is on PATH, and that coverage counters come back out. When
-# one of those breaks, every scenario fails at once and the logs all blame the
-# archive rather than the harness. This one fails alone, and first.
-#
-# It also covers the argument-handling paths that unit tests structurally
-# cannot reach: every one of them ends in os.Exit, which no in-process test can
-# survive, and all of them are in cmd/kura — the package with the largest
-# coverage gap.
 { lib, pkgs }:
 
 {
@@ -30,8 +19,6 @@
         machine.log(machine.succeed("lsblk -o NAME,SIZE,SERIAL"))
 
     with subtest("a cartridge can be formatted, loaded, and ejected"):
-        # One drive, one path, whatever is in it. The mount point says nothing
-        # about which volume this is; that is read from the medium.
         blank(machine, 1)
         mount = load(machine, 1)
         assert mount == "/mnt/lto", f"mounted at {mount}"
@@ -47,11 +34,9 @@
     with subtest("kura runs and reports its version"):
         assert_contains(kura(machine, "version"), "kura ", "version output")
 
-    # These are the os.Exit paths. They are worth naming individually because
-    # each is a distinct decision the CLI makes about bad input, and because
-    # coverage for all of them arrives only from running the real binary.
+    # os.Exit paths, which no in-process test survives
     with subtest("an unknown subcommand is refused with usage"):
-        out = kura(machine, "definitely-not-a-command", check=False)
+        out = kura(machine, "definitely-not-a-command", fails=True)
         assert_contains(out, "unknown command", "unknown-command error")
         assert_contains(out, "Usage:", "usage text")
 
@@ -59,48 +44,37 @@
         assert_contains(kura(machine, "help"), "Commands:", "help output")
 
     with subtest("required flags are enforced rather than defaulted"):
-        assert_contains(kura(machine, "write", check=False), "required", "write with no flags")
-        assert_contains(kura(machine, "verify", check=False), "required", "verify with no flags")
-        assert_contains(kura(machine, "restore", check=False), "required", "restore with no flags")
+        # the error itself, since every usage dump says "(required)" too
+        assert_contains(kura(machine, "write", fails=True), "error: -mount is required", "write with no flags")
+        assert_contains(kura(machine, "verify", fails=True), "error: -mount is required", "verify with no flags")
+        assert_contains(kura(machine, "restore", fails=True), "error: -mount and -into are both required",
+                        "restore with no flags")
 
     with subtest("restoring from an archive that holds nothing says so"):
-        # The first run's most likely mistake: the operator restores before
-        # anything has been written. A workdir exists — plan made one — but its
-        # catalog does not, and a missing catalog loads as an empty one rather
-        # than failing. The message has to name the reason, not a file.
         empty = "/var/lib/kura/planned-only"
         machine.succeed(f"mkdir -p {empty} && echo '{{}}' > {empty}/plan.json")
         out = kura(
             machine, "restore", "-workdir", empty,
-            "-mount", "/tmp/no-such-mount", "-into", "/tmp/nowhere", check=False,
+            "-mount", "/tmp/no-such-mount", "-into", "/tmp/nowhere", fails=True,
         )
-        assert_contains(out, "nothing to restore", "empty catalog")
+        assert_contains(out, "no generation has been written", "empty catalog")
 
     with subtest("a workdir that was never created is a different error"):
-        # Distinct from the above on purpose. "Nothing written yet" and "you
-        # pointed me at the wrong place" send the operator to different places,
-        # and the old interface could not tell them apart at all: a mistyped
-        # -catalog path loaded as an empty catalog and reported an empty
-        # archive.
+        # regression: a mistyped path loaded as an empty catalog and reported an empty archive
         out = kura(
             machine, "restore", "-workdir", "/var/lib/kura/nothing-here",
-            "-mount", "/tmp/no-such-mount", "-into", "/tmp/nowhere", check=False,
+            "-mount", "/tmp/no-such-mount", "-into", "/tmp/nowhere", fails=True,
         )
         assert_contains(out, "no workdir", "absent workdir")
 
     with subtest("per-command help lists that command's flags"):
-        for cmd in ["plan", "write", "verify", "restore", "volumes", "history", "at-gen"]:
-            status, out = kura_status(machine, cmd, "-h")
-            assert "-" in out, f"`kura {cmd} -h` printed nothing useful:\n{out}"
+        # every command has -workdir, and the top-level usage does not
+        for cmd in ["plan", "write", "pause", "verify", "restore", "volumes", "history", "at-gen"]:
+            assert_contains(kura(machine, cmd, "-h"), "-workdir string", f"`kura {cmd} -h`")
 
     with subtest("running with no arguments at all prints usage and fails"):
-        status, out = machine.execute("kura 2>&1")
-        assert status != 0, "bare `kura` should exit non-zero"
-        assert_contains(out, "Usage:", "bare invocation")
+        assert_contains(kura(machine, fails=True), "Usage:", "bare invocation")
 
-    # The optional flags. Each is a branch that only a real invocation reaches,
-    # and between them they are most of what plan can be asked to do beyond its
-    # defaults.
     with subtest("plan's optional outputs and modes"):
         make_source(machine, spec="tiny=20,small=6", seed=3)
         machine.succeed(f"touch {STORAGE}/notes.skipme")
@@ -111,62 +85,67 @@
             "-root", STORAGE, "-workdir", WORKDIR,
             "-lists", "/tmp/lists",
             "-exclude-from", "/tmp/ex.txt",
-            "-hash", "all",
-            "-capacity", "16MB", "-top-depth", "1",
+            "-capacity", "16MB",
         )
         assert_contains(out, "per-volume file lists written to", "-lists")
-        assert_contains(out, "hashing", "-hash all")
 
         volumes = plan_volumes(machine)
         for vid in volumes:
             machine.succeed(f"test -s /tmp/lists/{vid}.files")
-        # The exclusion took effect rather than being silently accepted.
         assert count_files(machine, "/tmp/lists") == len(volumes)
         machine.succeed(f"! grep -q skipme /tmp/lists/{volumes[0]}.files")
 
-    with subtest("bad values for plan's enumerated flags are refused"):
-        for flag, value in [("-hash", "sideways"), ("-match", "sideways")]:
+    with subtest("bad values for plan's flags are refused before anything is scanned"):
+        for flag, value, needle in [
+            ("-headroom", "-5%", "error: -headroom"),
+            ("-headroom", "100%", "error: -headroom"),
+            ("-tar-below", "bogus", "for flag -tar-below"),
+            ("-capacity", "99999999999999999999", "for flag -capacity"),
+        ]:
             out = kura(machine, "plan", "-root", STORAGE, "-workdir", WORKDIR,
-                       "-out", "-", flag, value, check=False)
-            assert_contains(out, "must be", f"{flag} {value}")
+                       "-dry-run", flag, value, fails=True)
+            assert_contains(out, needle, f"{flag} {value} is named")
+            assert "scanning" not in out, f"{flag} {value} was refused only after the scan:\n{out}"
 
     with subtest("plan with no -root is refused"):
-        out = kura(machine, "plan", "-workdir", WORKDIR, "-out", "-", check=False)
+        out = kura(machine, "plan", "-workdir", WORKDIR, "-dry-run", fails=True)
         assert_contains(out, "at least one -root is required", "missing -root")
+
+    with subtest("a stray argument is refused rather than ignored"):
+        # regression: parsing stops at a non-flag, so every flag after a stray argument was dropped
+        for args in (
+            ["plan", "-root", STORAGE, "extra", "-dry-run"],
+            ["write", "-mount", "/mnt/lto", "extra", "-quiet"],
+            ["pause", "extra"],
+            ["verify", "-mount", "/mnt/lto", "extra"],
+            ["restore", "-mount", "/mnt/lto", "-into", "/tmp/nowhere", "extra"],
+            ["volumes", "extra"],
+            ["history", "extra"],
+        ):
+            assert_contains(kura(machine, *args, fails=True), 'error: unexpected argument "extra"', f"kura {args[0]}")
 
     with subtest("at-gen wants exactly one generation"):
         for args in ([], ["1", "2"]):
-            status, out = kura_status(machine, "at-gen", "-workdir", WORKDIR, *args)
-            assert status != 0, f"at-gen accepted {args!r}:\n{out}"
+            out = kura(machine, "at-gen", "-workdir", WORKDIR, *args, fails=True)
+            assert_contains(out, "kura at-gen [flags] GENERATION", f"at-gen {args!r}")
 
-    with subtest("volumes flags an overdue verification"):
+    with subtest("volumes names a volume never verified as owed a scrub"):
         blank(machine, 1)
         write_volume(machine, 1, "-quiet")
-        assert_contains(verify_volume(machine, 1), "Clean.", "verify")
+        out = kura(machine, "volumes", "-workdir", WORKDIR)
+        assert_contains(out, "Most overdue first", "an unverified volume")
 
-        # A zero window makes a volume verified a moment ago already overdue,
-        # which is the only way to reach that branch without waiting months.
-        out = kura(machine, "volumes", "-workdir", WORKDIR, "-overdue", "0s")
-        assert_contains(out, "overdue", "overdue window")
-        assert_contains(out, "Most overdue first", "overdue advice")
-
-        status, out = kura_status(machine, "volumes", "-workdir", WORKDIR, "-overdue", "weekly")
-        assert status != 0, f"an unparseable window was accepted:\n{out}"
-
-    with subtest("a dry run touches nothing"):
-        blank(machine, 2)
-        mount = load(machine, 2)
-        kura(machine, "write", "-workdir", WORKDIR, "-mount", mount,
-             "-volume", volumes[0], "-dry-run", "-quiet")
-        # Counted the way the backend counts: files only, minus its own staging
-        # directory. A real ext4 cartridge also carries an empty lost+found from
-        # mkfs, which List skips because it skips directories — a difference
-        # between a real medium and a temp dir that only shows up here.
-        left = machine.succeed(
-            f"find {mount} -type f -not -path '*/.kura-tmp/*' | sed 's|^{mount}/||'"
-        ).split()
-        unload(machine)
-        assert left == [], f"a dry run left objects on the cartridge: {left}"
+    with subtest("a generation the catalog does not hold is refused"):
+        # regression: at-gen 99 printed generation 1's tree and exited 0; restore -at-gen -5 called the catalog empty
+        out = kura(machine, "at-gen", "-workdir", WORKDIR, "99", fails=True)
+        assert_contains(out, "has not been written", "at-gen 99")
+        for gen, needle in (("99", "has not been written"), ("-5", "1 or greater")):
+            out = kura(
+                machine, "restore", "-workdir", WORKDIR,
+                "-mount", "/tmp/no-such-mount", "-into", "/tmp/nowhere", "-at-gen", gen,
+                fails=True,
+            )
+            assert_contains(out, needle, f"restore -at-gen {gen}")
 
     with subtest("every invocation left coverage counters behind"):
         count = int(machine.succeed("ls -1 /var/lib/kura-coverage | wc -l").strip())

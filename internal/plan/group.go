@@ -1,9 +1,3 @@
-// Package plan decides what goes on which volume.
-//
-// It works in two steps. Group turns the flat write set into items — subtrees
-// small enough to be worth keeping together, and individual files when they are
-// not — and Pack places those items onto fixed-capacity volumes. Neither step
-// knows anything about the medium beyond a byte count.
 package plan
 
 import (
@@ -14,27 +8,16 @@ import (
 	"kura/internal/scan"
 )
 
-// Item is the unit the packer places on a volume.
-//
-// Keeping a directory together on one volume matters for restores: pulling back
-// a season folder or a BDMV should not mean mounting three cartridges. So an
-// item is a whole subtree when the subtree is small enough to be worth holding
-// together, and an individual file only when it is not.
+// Item is what the packer places on one volume: a subtree, or a run of its
+// children (DESIGN §4.1).
 type Item struct {
-	Name string `json:"name"`
+	Name  string `json:"name"`
+	Size  int64  `json:"size"` // stored bytes, framing included
+	Count int    `json:"files"`
+	Dir   bool   `json:"dir"`
 
-	// Size is what the item occupies on a volume, container framing included,
-	// because that is the number the packer has to fit.
-	Size  int64 `json:"size"`
-	Count int   `json:"files"`
-	Dir   bool  `json:"dir"`
-
-	// Files is everything in the item; Loose is the part written as objects of
-	// their own and Containers the rest, already assigned. None of it survives
-	// into the plan file — Entries carries the result — so a writer reading a
-	// plan back works from Entries alone.
 	Files      []*scan.File `json:"-"`
-	Loose      []*scan.File `json:"-"`
+	Loose      []*scan.File `json:"-"` // objects of their own; the rest are in Containers
 	Containers []Container  `json:"-"`
 }
 
@@ -63,16 +46,8 @@ func (n *node) insert(parts []string, f *scan.File) {
 	c.insert(parts[1:], f)
 }
 
-// Group turns a flat file list into packable items.
-//
-// A subtree becomes one atomic item when it fits within maxGroup. Larger
-// subtrees are broken up: their files and child directories are gathered into
-// runs of at most maxGroup, in name order, and only children that individually
-// exceed the cap are descended into.
-//
-// The cap is measured in source bytes, because grouping is a locality decision
-// about what a restore has to mount together. Each item's Size then comes back
-// in stored bytes, because packing is a capacity decision.
+// Group applies DESIGN §4.1. maxGroup counts source bytes, as it decides what a
+// restore mounts together; Item.Size is stored bytes, as packing is capacity.
 func Group(files []*scan.File, maxGroup int64, lay Layout) []Item {
 	if len(files) == 0 {
 		return nil
@@ -94,9 +69,6 @@ func Group(files []*scan.File, maxGroup int64, lay Layout) []Item {
 }
 
 func emit(n *node, path string, maxGroup int64, lay Layout, out *[]Item) {
-	if n.size == 0 {
-		return
-	}
 	if n.size <= maxGroup {
 		files := make([]*scan.File, 0, 16)
 		collect(n, &files)
@@ -106,7 +78,6 @@ func emit(n *node, path string, maxGroup int64, lay Layout, out *[]Item) {
 		return
 	}
 
-	// Too large to hold together. Chunk the files living directly here...
 	if len(n.files) > 0 {
 		direct := append([]*scan.File(nil), n.files...)
 		sort.Slice(direct, func(i, j int) bool { return direct[i].Path < direct[j].Path })
@@ -138,13 +109,7 @@ func emit(n *node, path string, maxGroup int64, lay Layout, out *[]Item) {
 		flush()
 	}
 
-	// ...then the subdirectories, merging consecutive siblings that fit.
-	//
-	// The merge is not optional. Emitting one item per child instead means a
-	// fanout directory — immich's hash tree is the real example — produces an
-	// item per leaf: a first attempt over the real archive gave 107,051 of
-	// them, 99,492 under 10 MB. Merging brings it to 4,298 (DESIGN §4.1). Only
-	// children that individually exceed the cap are descended into.
+	// siblings merge into runs, or a fanout tree gives an item per leaf (DESIGN §4.1)
 	names := make([]string, 0, len(n.children))
 	for name := range n.children {
 		names = append(names, name)
@@ -161,8 +126,6 @@ func emit(n *node, path string, maxGroup int64, lay Layout, out *[]Item) {
 		for _, c := range run {
 			collect(c, &files)
 		}
-		// A run of one keeps the plain subtree name, so merging changes nothing
-		// for a tree whose children each fill the cap on their own.
 		name := path + "/" + run[0].name + "/"
 		if len(run) > 1 {
 			name = path + "/[" + run[0].name + " .. " + run[len(run)-1].name + "]/"
@@ -172,13 +135,8 @@ func emit(n *node, path string, maxGroup int64, lay Layout, out *[]Item) {
 	}
 	for _, name := range names {
 		c := n.children[name]
-		if c.size == 0 {
-			continue
-		}
 		if c.size > maxGroup {
-			// Descending breaks the run: the siblings on either side are no
-			// longer consecutive, and a name claiming to span them would lie.
-			flushRun()
+			flushRun() // a run spanning this child would be named for a range it does not hold
 			emit(c, path+"/"+name, maxGroup, lay, out)
 			continue
 		}

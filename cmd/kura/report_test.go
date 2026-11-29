@@ -16,14 +16,8 @@ func mkfile(path string, size int64) *scan.File {
 	return &scan.File{Path: path, Size: size, Mode: 0o644}
 }
 
-func catalogOf(recs ...*catalog.Record) *catalog.Catalog {
-	c := catalog.New()
-	c.Add(recs...)
-	return c
-}
-
 func TestGroupKeyIsRootRelative(t *testing.T) {
-	roots := []string{"/storage", "/storage_ssd"}
+	roots := []scan.Root{{Scan: "/storage"}, {Scan: "/storage_ssd"}}
 	cases := []struct {
 		path  string
 		depth int
@@ -34,7 +28,6 @@ func TestGroupKeyIsRootRelative(t *testing.T) {
 		{"/storage/Anime/Show 01/Season 01/ep01.mkv", 1, "/storage/Anime"},
 		{"/storage/readme.txt", 2, "/storage/"},
 		{"/storage_ssd/db/x.sql", 1, "/storage_ssd/db"},
-		// The longest matching root wins, so a nested root is not swallowed.
 		{"/storage/ISOs/disc15.iso", 2, "/storage/ISOs"},
 	}
 	for _, c := range cases {
@@ -51,7 +44,7 @@ func TestTopDirsAggregatesByDirectory(t *testing.T) {
 		mkfile("/storage/Music/x/1.flac", 5*gb),
 	}
 	var buf bytes.Buffer
-	topDirs(files, []string{"/storage"}, 1, 10, &buf)
+	topDirs(files, []scan.Root{{Scan: "/storage"}}, 1, 10, &buf)
 	out := buf.String()
 
 	if !strings.Contains(out, "/storage/ISOs") {
@@ -65,22 +58,6 @@ func TestTopDirsAggregatesByDirectory(t *testing.T) {
 	}
 }
 
-func TestReportRunsOnAnEmptyPlan(t *testing.T) {
-	p := &plan.Plan{Format: plan.Format}
-	d := new(scan.Delta)
-	stats := new(scan.Stats)
-	p.Finalize(d, stats, nil)
-
-	var buf bytes.Buffer
-	writeReport(&buf, p, d, stats, false)
-	if !strings.Contains(buf.String(), "=== VOLUMES ===") {
-		t.Errorf("empty plan should still produce a report, got:\n%s", buf.String())
-	}
-}
-
-// TestReportCallsOutLostRewrites keeps a damaged volume from reading as a busy
-// week. The bytes land in the modified count either way, so the report has to
-// say which of them are replacing copies that are gone.
 func TestReportCallsOutLostRewrites(t *testing.T) {
 	d := &scan.Delta{
 		Modified:      []*scan.File{mkfile("/storage/x", 100)},
@@ -88,17 +65,17 @@ func TestReportCallsOutLostRewrites(t *testing.T) {
 		ReplacingLost: 1,
 	}
 	p := &plan.Plan{Format: plan.Format}
-	p.Finalize(d, new(scan.Stats), nil)
+	p.Finalize(d)
 
 	var buf bytes.Buffer
-	writeReport(&buf, p, d, new(scan.Stats), false)
+	writeReport(&buf, p, d, new(scan.Stats))
 	if !strings.Contains(buf.String(), "recorded as lost") {
 		t.Errorf("the report did not distinguish damage from ordinary edits:\n%s", buf.String())
 	}
 }
 
 func TestWriteHistoryRendersTheTimeline(t *testing.T) {
-	cat := catalogOf(
+	cat := catalog.New(
 		&catalog.Record{Path: "/storage/a", Size: 10, Volume: "LTO001", Gen: 1, DeletedGen: 3},
 		&catalog.Record{Path: "/storage/b", Size: 20, Volume: "LTO001", Gen: 1},
 		&catalog.Record{Path: "/storage/b", Size: 25, Volume: "LTO002", Gen: 2},
@@ -120,33 +97,15 @@ func TestWriteHistoryRendersTheTimeline(t *testing.T) {
 			t.Errorf("history output missing %q:\n%s", want, out)
 		}
 	}
-
-	var stateBuf bytes.Buffer
-	if lost := writeStateAt(&stateBuf, cat, 1); lost != 0 {
-		t.Errorf("nothing is lost in this catalog, got %d", lost)
-	}
-	state := stateBuf.String()
-	if !strings.Contains(state, "3 files") {
-		t.Errorf("generation 1 held 3 files:\n%s", state)
-	}
-	if !strings.Contains(state, "LTO001") {
-		t.Errorf("generation 1 restores from LTO001:\n%s", state)
-	}
-	if strings.Contains(state, "LTO003") {
-		t.Errorf("generation 1 predates LTO003:\n%s", state)
-	}
 }
 
-// TestStateAtIsHonestAboutHoles is the requirement DESIGN §5.1 states outright:
-// a point-in-time query must say "N objects unavailable" rather than quietly
-// return a short tree that looks like a complete restore of a smaller archive.
 func TestStateAtIsHonestAboutHoles(t *testing.T) {
-	cat := catalogOf(
+	cat := catalog.New(
 		&catalog.Record{Path: "/storage/fine", Size: 100, Volume: "LTO002", Gen: 1},
 		&catalog.Record{Path: "/storage/damaged", Size: 200, Volume: "LTO001", Gen: 1,
 			Lost: &catalog.Lost{Gen: 4, Reason: catalog.LostMedia, Detail: "LTO001 unreadable"}},
 		&catalog.Record{Path: "/storage/dropped", Size: 300, Volume: "LTO001", Gen: 1,
-			Lost: &catalog.Lost{Gen: 5, Reason: catalog.LostReclaimed, Detail: "LTO001 reclaimed"}},
+			Lost: &catalog.Lost{Gen: 5, Reason: catalog.LostMedia, Detail: "LTO001 unreadable"}},
 	)
 
 	var buf bytes.Buffer
@@ -156,19 +115,66 @@ func TestStateAtIsHonestAboutHoles(t *testing.T) {
 	if lost != 2 {
 		t.Errorf("expected 2 unavailable objects, got %d", lost)
 	}
-	// The path is still listed: the tree is reported in full, with the holes
-	// named, rather than silently shortened.
 	if !strings.Contains(out, "3 files") {
 		t.Errorf("all three paths existed at generation 1:\n%s", out)
 	}
 	if !strings.Contains(out, "UNAVAILABLE") {
 		t.Errorf("the holes were not reported:\n%s", out)
 	}
-	// The two reasons are never collapsed: one was suffered, one was chosen.
 	if !strings.Contains(out, "unreadable on their media") {
 		t.Errorf("media loss not described:\n%s", out)
 	}
-	if !strings.Contains(out, "dropped by a reclamation") {
-		t.Errorf("reclamation not described:\n%s", out)
+}
+
+// TestStateAtCountsASplitFileMissingAFragment: at-gen counted only lost
+// markers, so a split file missing a fragment was no hole and it exited 0.
+func TestStateAtCountsASplitFileMissingAFragment(t *testing.T) {
+	cat := catalog.New(
+		&catalog.Record{Path: "/storage/whole", Size: 100, Volume: "LTO001", Gen: 1},
+		&catalog.Record{Path: "/storage/film.mkv", Size: 3000, Gen: 1, Parts: []catalog.Part{
+			{Volume: "LTO001", Object: "data/storage/film.mkv.part001", Offset: 0, Length: 1000},
+			{Volume: "LTO003", Object: "data/storage/film.mkv.part003", Offset: 2000, Length: 1000},
+		}},
+	)
+
+	var buf bytes.Buffer
+	missing := writeStateAt(&buf, cat, 1)
+	out := buf.String()
+
+	if missing != 1 {
+		t.Errorf("expected the half-stored split file to count as unavailable, got %d", missing)
+	}
+	if !strings.Contains(out, "INCOMPLETE") {
+		t.Errorf("the missing fragment was not reported:\n%s", out)
+	}
+}
+
+// TestStateAtListsASplitFileUnderTheVolumesHoldingIt: a split file was tallied
+// under "(no volume recorded)" and its volumes left out of those to mount.
+func TestStateAtListsASplitFileUnderTheVolumesHoldingIt(t *testing.T) {
+	cat := catalog.New(
+		&catalog.Record{Path: "/storage/whole", Size: 1000, Volume: "LTO001", Gen: 1},
+		&catalog.Record{Path: "/storage/film.mkv", Size: 2000, Gen: 1, Parts: []catalog.Part{
+			{Volume: "LTO002", Object: "data/storage/film.mkv.part001", Offset: 0, Length: 1000},
+			{Volume: "LTO003", Object: "data/storage/film.mkv.part002", Offset: 1000, Length: 1000},
+		}},
+	)
+
+	var buf bytes.Buffer
+	writeStateAt(&buf, cat, 1)
+	out := buf.String()
+	rows := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) >= 4 {
+			rows[f[0]] = strings.Join(f[1:4], " ")
+		}
+	}
+	for _, v := range []string{"LTO002", "LTO003"} {
+		if rows[v] != "1 1.00 kB" {
+			t.Errorf("%s should hold one file's fragment of 1.00 kB:\n%s", v, out)
+		}
+	}
+	if strings.Contains(out, "no volume recorded") || !strings.Contains(out, "Mount 3 volumes") {
+		t.Errorf("all three volumes are needed, by name:\n%s", out)
 	}
 }

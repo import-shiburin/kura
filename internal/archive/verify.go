@@ -2,10 +2,14 @@ package archive
 
 import (
 	"archive/tar"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"time"
 
 	"kura/internal/catalog"
@@ -13,156 +17,143 @@ import (
 	"kura/internal/volume"
 )
 
-// Finding is one object that did not read back as recorded.
 type Finding struct {
 	Path   string
 	Object string
 	Err    error
 }
 
-// VerifyResult is what one volume's scrub found.
 type VerifyResult struct {
-	Volume  string
-	Checked int
-	Bytes   int64
+	Volume     string
+	Checked    int
+	Bytes      int64
+	Findings   []Finding
+	Metadata   []Finding // bookkeeping damage: fails the scrub, marks nothing lost
+	Superseded []string  // catalog copies a rerun replaced, not judged: a power cut may have zeroed them
+	Stopped    bool      // a partial pass: stamps no LastVerified, calls nothing unclaimed
+	Unclaimed  []string  // reported, never deleted: the catalog lost track of a write
+	Recovered  []string  // lost before, read back as recorded now
 
-	// Elapsed and Bytes together give the throughput figure that channel 3 of
-	// the degradation signals depends on. A drive re-reading marginal media
-	// internally delivers data more slowly, and that slowdown is the only sign
-	// of corrections the filesystem hides — but only if it is collected from
-	// the very first scrub, since a trend started late is worthless (DESIGN
-	// §8.1).
-	Elapsed time.Duration
-
-	Findings []Finding
-
-	// Stopped reports that the operator asked the scrub to stop before it had
-	// read everything. A partial pass says nothing about the rest of the volume,
-	// so it neither stamps LastVerified nor reports what it never reached as
-	// unclaimed — and it is not Clean, whatever it found.
-	Stopped bool
-
-	// Unclaimed lists objects present on the volume that no record accounts
-	// for. They are reported rather than deleted: on media that never reclaims
-	// space, an object nothing remembers is a sign the catalog lost track of a
-	// write, and the answer is to look, not to tidy.
-	Unclaimed []string
+	clean map[[2]string]bool // (path, object) that read back as recorded
 }
 
-// Failed reports whether anything did not read back as recorded.
-func (r *VerifyResult) Failed() bool { return len(r.Findings) > 0 }
+func (r *VerifyResult) Failed() bool { return len(r.Findings) > 0 || len(r.Metadata) > 0 }
 
-// Verify reads every object this volume is recorded as holding and checks it
-// against the digest the writer stored.
-//
-// This is the only tier that catches actual bit rot, and it is the expensive
-// one — a full volume is hours. Nothing below us reports a correction, so a
-// read either succeeds, in which case we cannot tell how hard the drive worked,
-// or it fails outright (DESIGN §8.1). Detect and report; never repair.
-//
-// Records whose objects cannot be produced are marked lost, which is what makes
-// the next cycle re-source them from the live tree without any extra machinery.
+// Verify detects and never repairs (DESIGN §8.1). With mark, failed records are
+// marked lost, so the next plan writes those files again.
 func Verify(ctx context.Context, vol volume.Volume, cat *catalog.Catalog, mark bool) (*VerifyResult, error) {
-	// Which volume this is comes off the medium. There is no plan here to say
-	// what was expected — a scrub checks whatever is in the drive — so the
-	// header is both the identity and the only thing to check it against.
-	h, err := ReadHeader(ctx, vol)
+	h, damaged, err := identify(ctx, vol, cat)
 	if err != nil {
 		return nil, err
 	}
-	started := time.Now()
-	res := &VerifyResult{Volume: h.Volume}
-
-	records := cat.OnVolume(h.Volume)
-	// Both plaintext metadata objects are accounted for by existing rather than
-	// by a catalog record; an unclaimed report on them would be noise on every
-	// single verify.
-	claimed := map[string]bool{HeaderObject: true, ArchiveObject: true}
-
-	// Group container members so each container is read once, in one pass,
-	// rather than once per member. On tape that is the difference between a
-	// sequential read and a seek per file.
-	byContainer := make(map[string][]*catalog.Record)
-	for _, r := range records {
-		// A scrub has nothing to commit, so it stops between objects and needs
-		// no checkpoint: the object in flight finishes and the volume is left
-		// exactly as it was found. DESIGN §11.1.
-		if ctx.Err() != nil {
-			res.Stopped = true
-			break
-		}
-		switch {
-		case r.Inside():
-			byContainer[r.Container] = append(byContainer[r.Container], r)
-		case len(r.Parts) > 0:
-			res.checkParts(ctx, vol, r, claimed)
-		default:
-			res.checkObject(ctx, vol, r, claimed)
-		}
-	}
-	for name, members := range byContainer {
-		if res.Stopped || ctx.Err() != nil {
-			res.Stopped = true
-			break
-		}
-		res.checkContainer(ctx, vol, name, members, claimed)
+	res := &VerifyResult{Volume: h.Volume, clean: make(map[[2]string]bool)}
+	if damaged != nil {
+		res.Metadata = append(res.Metadata, Finding{Path: archiveObject, Object: archiveObject, Err: damaged})
 	}
 
-	// Skipped outright on a partial pass. Nothing the scrub did not reach is in
-	// claimed, so listing the volume now would report most of it as objects no
-	// record accounts for — an alarm about the operator's own Ctrl-C.
-	if !res.Stopped {
+	claimed := map[string]bool{headerObject: true, archiveObject: true}
+	res.Stopped = eachObject(ctx, cat.OnVolume(h.Volume),
+		func(rec *catalog.Record) { res.checkParts(ctx, vol, rec, claimed) },
+		func(name string, recs []*catalog.Record) { res.checkObject(ctx, vol, name, recs, claimed) },
+		func(name string, recs []*catalog.Record) { res.checkContainer(ctx, vol, name, recs, claimed) })
+
+	if !res.Stopped { // what was not reached is not in claimed
 		objs, err := vol.List(ctx)
 		if err != nil {
 			return nil, err
 		}
+		var copies []string
 		for _, o := range objs {
-			if !claimed[o.Name] && !isGenerationObject(o.Name) {
+			switch {
+			case claimed[o.Name]:
+			case isGenerationObject(o.Name):
+				copies = append(copies, o.Name)
+			default:
 				res.Unclaimed = append(res.Unclaimed, o.Name)
 			}
 		}
+		current, superseded := newestCopies(copies)
+		for _, name := range current {
+			res.checkCatalogCopy(ctx, vol, name, cat.Header.Archive)
+		}
+		res.Superseded = superseded
 	}
 
-	res.Elapsed = time.Since(started)
 	if mark {
-		// markLost is still right on a partial pass: it acts on findings, and a
-		// finding is an object that was read and did not match. What was never
-		// reached produced no finding and is left alone.
-		res.markLost(cat)
+		res.markLost(cat) // right on a partial pass too: findings are objects that were read
 		info := cat.Header.Volume(res.Volume)
-		// Only a clean pass updates the timestamp. A volume with findings has
-		// not been verified; it has been found wanting, and it should still
-		// come up as overdue until it reads clean or is migrated. A volume only
-		// half read has not been verified either.
-		if !res.Failed() && !res.Stopped {
+		if !res.Failed() && !res.Stopped { // a volume found wanting stays overdue
 			info.LastVerified = time.Now().UTC().Format(time.RFC3339)
 		}
 	}
 	return res, nil
 }
 
-func (r *VerifyResult) checkObject(ctx context.Context, vol volume.Volume, rec *catalog.Record, claimed map[string]bool) {
-	name := rec.ObjectName()
+// eachObject visits each object once: fragments as met, whole objects in
+// first-seen order, then containers in name order so a tape reads front to back.
+// It reports whether ctx stopped it, which happens only between objects.
+func eachObject(ctx context.Context, recs []*catalog.Record, parts func(*catalog.Record), object, container func(string, []*catalog.Record)) bool {
+	byContainer := make(map[string][]*catalog.Record)
+	byObject := make(map[string][]*catalog.Record) // every move of a file adds a record naming the same bytes
+	var objects []string
+	for _, rec := range recs {
+		if ctx.Err() != nil {
+			return true
+		}
+		switch {
+		case rec.Inside():
+			byContainer[rec.Container] = append(byContainer[rec.Container], rec)
+		case len(rec.Parts) > 0:
+			parts(rec)
+		default:
+			if _, seen := byObject[rec.Object]; !seen {
+				objects = append(objects, rec.Object)
+			}
+			byObject[rec.Object] = append(byObject[rec.Object], rec)
+		}
+	}
+	for _, name := range objects {
+		if ctx.Err() != nil {
+			return true
+		}
+		object(name, byObject[name])
+	}
+	for _, name := range slices.Sorted(maps.Keys(byContainer)) {
+		if ctx.Err() != nil {
+			return true
+		}
+		container(name, byContainer[name])
+	}
+	return false
+}
+
+func (r *VerifyResult) checkObject(ctx context.Context, vol volume.Volume, name string, recs []*catalog.Record, claimed map[string]bool) {
 	claimed[name] = true
-	_, full, err := digestObject(ctx, vol, name, rec.Size)
+	_, full, err := digestObject(ctx, vol, name, recs[0].Size)
 	if err != nil {
-		r.Findings = append(r.Findings, Finding{Path: rec.Path, Object: name, Err: err})
+		for _, rec := range recs {
+			r.Findings = append(r.Findings, Finding{Path: rec.Path, Object: name, Err: err})
+		}
 		return
 	}
 	r.Checked++
-	r.Bytes += rec.Size
-	if rec.FullHash != "" && full != rec.FullHash {
-		r.Findings = append(r.Findings, Finding{
-			Path: rec.Path, Object: name,
-			Err: errors.New("digest mismatch: the object read back is not what was written"),
-		})
+	r.Bytes += recs[0].Size
+	for _, rec := range recs {
+		if full != rec.FullHash {
+			r.Findings = append(r.Findings, Finding{
+				Path: rec.Path, Object: name,
+				Err: errors.New("digest mismatch: the object read back is not what was written"),
+			})
+			continue
+		}
+		r.clean[[2]string{rec.Path, name}] = true
 	}
 }
 
 func (r *VerifyResult) checkParts(ctx context.Context, vol volume.Volume, rec *catalog.Record, claimed map[string]bool) {
 	for _, p := range rec.Parts {
 		if p.Volume != r.Volume {
-			continue // another cartridge's problem, checked when it is mounted
+			continue
 		}
 		claimed[p.Object] = true
 		_, full, err := digestObject(ctx, vol, p.Object, p.Length)
@@ -172,7 +163,7 @@ func (r *VerifyResult) checkParts(ctx context.Context, vol volume.Volume, rec *c
 		}
 		r.Checked++
 		r.Bytes += p.Length
-		if p.Hash != "" && full != p.Hash {
+		if full != p.Hash {
 			r.Findings = append(r.Findings, Finding{
 				Path: rec.Path, Object: p.Object,
 				Err: errors.New("digest mismatch on a fragment"),
@@ -185,43 +176,50 @@ func (r *VerifyResult) checkContainer(ctx context.Context, vol volume.Volume, na
 	claimed[name] = true
 	digests, err := digestContainer(ctx, vol, name)
 	if err != nil {
-		// One unreadable container costs every file in it. That is the blast
-		// radius containers trade away for write speed, and the report has to
-		// name each casualty rather than the container alone.
 		for _, m := range members {
 			r.Findings = append(r.Findings, Finding{Path: m.Path, Object: name, Err: err})
 		}
 		return
 	}
 	for _, m := range members {
-		d, ok := digests[m.ObjectName()]
+		d, ok := digests[m.Object]
 		if !ok {
 			r.Findings = append(r.Findings, Finding{
 				Path: m.Path, Object: name,
-				Err: fmt.Errorf("container does not hold member %q", m.ObjectName()),
+				Err: fmt.Errorf("container does not hold member %q", m.Object),
 			})
 			continue
 		}
 		r.Checked++
 		r.Bytes += m.Size
-		if m.FullHash != "" && d.full != m.FullHash {
+		if d.full != m.FullHash {
 			r.Findings = append(r.Findings, Finding{
 				Path: m.Path, Object: name,
 				Err: errors.New("digest mismatch inside the container"),
 			})
+			continue
 		}
+		r.clean[[2]string{m.Path, name}] = true
 	}
 }
 
-// markLost records what could not be read, so the next cycle re-protects it.
+// markLost marks only the versions stored in the failed object (DESIGN §5.1).
 func (r *VerifyResult) markLost(cat *catalog.Catalog) {
 	byPath := make(map[string][]*catalog.Record)
 	for _, rec := range cat.OnVolume(r.Volume) {
 		byPath[rec.Path] = append(byPath[rec.Path], rec)
+		// a split file's marker stays: this pass cannot vouch for fragments on other volumes
+		if rec.IsLost() && len(rec.Parts) == 0 && r.clean[[2]string{rec.Path, rec.ReadFrom()}] {
+			rec.Lost = nil
+			r.Recovered = append(r.Recovered, rec.Path)
+		}
 	}
 	gen := cat.MaxGen()
 	for _, f := range r.Findings {
 		for _, rec := range byPath[f.Path] {
+			if !storedIn(rec, r.Volume, f.Object) {
+				continue
+			}
 			rec.MarkLost(catalog.Lost{
 				Gen:    gen,
 				Reason: catalog.LostMedia,
@@ -231,24 +229,98 @@ func (r *VerifyResult) markLost(cat *catalog.Catalog) {
 	}
 }
 
-// digestObject reads one object and returns its sampled and whole-file digests.
+func storedIn(rec *catalog.Record, id, object string) bool {
+	for _, p := range rec.Parts {
+		if p.Volume == id && p.Object == object {
+			return true
+		}
+	}
+	if rec.Volume != id {
+		return false
+	}
+	if rec.Inside() {
+		return rec.Container == object
+	}
+	return rec.Object == object
+}
+
+func newestCopies(names []string) (current, superseded []string) {
+	newest := make(map[int]int)
+	for _, name := range names {
+		if gen, n, ok := catalogCopyNumber(name); ok {
+			newest[gen] = max(newest[gen], n/catalogCopyBlock)
+		}
+	}
+	for _, name := range names {
+		if gen, n, ok := catalogCopyNumber(name); ok && n/catalogCopyBlock < newest[gen] {
+			superseded = append(superseded, name)
+			continue
+		}
+		current = append(current, name)
+	}
+	return current, superseded
+}
+
+// checkCatalogCopy reads a copy to the end, where gzip checks its CRC.
+func (r *VerifyResult) checkCatalogCopy(ctx context.Context, vol volume.Volume, name, archiveID string) {
+	if err := readCatalogCopy(ctx, vol, name, archiveID); err != nil {
+		r.Metadata = append(r.Metadata, Finding{Path: name, Object: name, Err: err})
+		return
+	}
+	r.Checked++
+}
+
+func readCatalogCopy(ctx context.Context, vol volume.Volume, name, archiveID string) error {
+	rc, err := vol.Get(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	gz, err := gzip.NewReader(rc)
+	if err != nil {
+		return fmt.Errorf("the volume's own index does not decompress: %w", err)
+	}
+	defer gz.Close()
+	dec := json.NewDecoder(gz)
+	var h catalog.Header
+	switch err := dec.Decode(&h); {
+	case errors.Is(err, io.EOF):
+		return errors.New("the volume's own index is empty")
+	case err != nil:
+		return fmt.Errorf("the volume's own index has no readable header: %w", err)
+	case archiveID != "" && h.Archive != archiveID:
+		return fmt.Errorf("the volume's own index names archive %s, and this catalog describes %s", h.Archive, archiveID)
+	}
+	for {
+		var rec catalog.Record
+		switch err := dec.Decode(&rec); {
+		case errors.Is(err, io.EOF):
+			return nil
+		case err != nil:
+			return fmt.Errorf("reading the volume's own index: %w", err)
+		}
+	}
+}
+
+func digest(r io.Reader, n int64) (sampled, full string, err error) {
+	h := scan.NewHasher(n)
+	if _, err := io.Copy(h, r); err != nil {
+		return "", "", err
+	}
+	return h.Sums()
+}
+
 func digestObject(ctx context.Context, vol volume.Volume, name string, size int64) (sampled, full string, err error) {
 	rc, err := vol.Get(ctx, name)
 	if err != nil {
 		return "", "", err
 	}
 	defer rc.Close()
-
-	h := scan.NewHasher(size)
-	if _, err := io.Copy(h, rc); err != nil {
-		return "", "", err
-	}
-	return h.Sums()
+	return digest(rc, size)
 }
 
 type memberDigest struct{ sampled, full string }
 
-// digestContainer reads a container once and digests every member.
 func digestContainer(ctx context.Context, vol volume.Volume, name string) (map[string]memberDigest, error) {
 	rc, err := vol.Get(ctx, name)
 	if err != nil {
@@ -266,14 +338,10 @@ func digestContainer(ctx context.Context, vol volume.Volume, name string) (map[s
 		if err != nil {
 			return nil, err
 		}
-		if hdr.Typeflag != tar.TypeReg {
+		if _, seen := out[hdr.Name]; seen || hdr.Typeflag != tar.TypeReg { // the first of a repeated name, as restore takes it
 			continue
 		}
-		h := scan.NewHasher(hdr.Size)
-		if _, err := io.Copy(h, tr); err != nil {
-			return nil, err
-		}
-		sampled, full, err := h.Sums()
+		sampled, full, err := digest(tr, hdr.Size)
 		if err != nil {
 			return nil, fmt.Errorf("member %s: %w", hdr.Name, err)
 		}

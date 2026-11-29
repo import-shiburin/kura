@@ -4,24 +4,30 @@ import (
 	"archive/tar"
 	"bytes"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"kura/internal/scan"
 )
 
-// encodedSize builds the tar an item's container describes and reports how big
-// it actually comes out, which is the number the estimate has to cover.
-func encodedSize(t *testing.T, c Container) int64 {
+// mtimes the writer can meet; the first encodes longest.
+var mtimes = []time.Time{
+	time.Unix(math.MinInt64, 1),
+	time.Date(2025, 3, 14, 15, 9, 26, 535897932, time.UTC),
+	time.Unix(1_700_000_000, 0),
+	time.Unix(-1, 1),
+}
+
+// encodedSize is the real tar a container describes, built with the writer's header.
+func encodedSize(t *testing.T, c Container, mtime time.Time) int64 {
 	t.Helper()
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	for _, f := range c.Files {
-		if err := tw.WriteHeader(&tar.Header{
-			Name: memberName(f.Path),
-			Mode: 0o644,
-			Size: f.Size,
-		}); err != nil {
+		if err := tw.WriteHeader(MemberHeader(StoredName(f.Path), f.Size, 0o644, mtime)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := tw.Write(make([]byte, f.Size)); err != nil {
@@ -34,13 +40,7 @@ func encodedSize(t *testing.T, c Container) int64 {
 	return int64(buf.Len())
 }
 
-// TestContainerEstimateCoversTheRealTar is the bug this accounting exists for.
-// Packing by source bytes overfilled a volume by exactly the framing tar adds —
-// 2.11 GB across the real archive's small files, and enough on any one volume
-// to stop a write partway with the cartridge half full.
-//
-// The estimate must never come in under the truth. Coming in over costs a
-// kilobyte of unused tape.
+// packing overfilled volumes by tar's framing, PAX headers included
 func TestContainerEstimateCoversTheRealTar(t *testing.T) {
 	long := "/storage/" + strings.Repeat("deeply/nested/", 12) + "file"
 
@@ -61,6 +61,10 @@ func TestContainerEstimateCoversTheRealTar(t *testing.T) {
 			mkfile("/"+strings.Repeat("z", 101), 100),
 		}},
 		{"one file", []*scan.File{mkfile("/only", 1)}},
+		{"a short name that is not ASCII", []*scan.File{mkfile("/storage/音楽/曲.mp3", 4096)}},
+		{"names where a path and an mtime record outgrow the slack", []*scan.File{
+			mkfile("/"+strings.Repeat("w", 472), 10), mkfile("/"+strings.Repeat("v", 479), 10),
+		}},
 	}
 
 	lay := Layout{Generation: 1, TarBelow: 1 << 20}
@@ -70,23 +74,55 @@ func TestContainerEstimateCoversTheRealTar(t *testing.T) {
 			if len(it.Containers) != 1 {
 				t.Fatalf("expected one container, got %d", len(it.Containers))
 			}
-			actual := encodedSize(t, it.Containers[0])
-			if it.Containers[0].Size < actual {
-				t.Errorf("estimated %d bytes, the tar is actually %d — a volume packed on this would overfill",
-					it.Containers[0].Size, actual)
-			}
-			// Generous is fine, wildly generous is waste.
-			if it.Containers[0].Size > actual+int64(len(c.files)+1)*1024 {
-				t.Errorf("estimated %d bytes for a %d-byte tar, which over-reserves badly",
-					it.Containers[0].Size, actual)
+			for _, mtime := range mtimes {
+				actual := encodedSize(t, it.Containers[0], mtime)
+				if it.Containers[0].Size < actual {
+					t.Errorf("mtime %v: estimated %d bytes, the tar is actually %d — a volume packed on this would overfill",
+						mtime, it.Containers[0].Size, actual)
+				}
+				// Generous is fine, wildly generous is waste.
+				if it.Containers[0].Size > actual+int64(len(c.files)+1)*1024 {
+					t.Errorf("mtime %v: estimated %d bytes for a %d-byte tar, which over-reserves badly",
+						mtime, it.Containers[0].Size, actual)
+				}
 			}
 		})
 	}
 }
 
-// TestItemSizeIsStoredBytesNotSourceBytes keeps the packer working in the units
-// the medium charges in. Two files of 10 bytes do not take 20 bytes on a volume
-// once they are inside a container.
+type countingWriter int64
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	*c += countingWriter(len(p))
+	return len(p), nil
+}
+
+// exact at the longest mtime and never short at others, for the archive/tar that builds the binary
+func TestTheEstimateIsWhatArchiveTarWrites(t *testing.T) {
+	for n := 1; n <= 1100; n++ {
+		for _, name := range []string{
+			strings.Repeat("a", n),
+			strings.Repeat("音", n/3) + strings.Repeat("a", n%3),
+			strings.Repeat("a", n-1) + "\xff",
+		} {
+			for _, size := range []int64{0, 513, 1 << 33} {
+				want := tarMemberBytes(name, size)
+				for i, mtime := range mtimes {
+					var c countingWriter
+					if err := tar.NewWriter(&c).WriteHeader(MemberHeader(name, size, 0o644, mtime)); err != nil {
+						t.Fatal(err)
+					}
+					got := int64(c) + padTo(size, tarBlock)
+					if i == 0 && got != want || got > want {
+						t.Fatalf("%d-byte name %q, size %d, mtime %v: archive/tar writes %d, the estimate is %d",
+							len(name), name[:min(len(name), 12)], size, mtime, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestItemSizeIsStoredBytesNotSourceBytes(t *testing.T) {
 	files := []*scan.File{mkfile("/storage/a", 10), mkfile("/storage/b", 20)}
 
@@ -108,9 +144,6 @@ func TestItemSizeIsStoredBytesNotSourceBytes(t *testing.T) {
 	}
 }
 
-// TestLargeFilesStayOutOfContainers is the threshold doing its job: a file that
-// carries real data keeps its own object, so damage costs it alone and a
-// restore of one file does not read a container.
 func TestLargeFilesStayOutOfContainers(t *testing.T) {
 	lay := Layout{Generation: 3, TarBelow: 1 << 20}
 	it := lay.makeItem("/storage/Movie/", []*scan.File{
@@ -130,8 +163,7 @@ func TestLargeFilesStayOutOfContainers(t *testing.T) {
 	}
 }
 
-// TestContainersRollAtTheCap bounds both the staging file a container is built
-// in and the blast radius of a torn one.
+// the cap bounds the staging file and the blast radius of a torn container
 func TestContainersRollAtTheCap(t *testing.T) {
 	var files []*scan.File
 	for i := range 10 {
@@ -160,9 +192,6 @@ func TestContainersRollAtTheCap(t *testing.T) {
 	}
 }
 
-// TestEveryFileIsWrittenExactlyOnce is the conservation property the layout has
-// to preserve: a file is either loose or in exactly one container, never both
-// and never neither.
 func TestEveryFileIsWrittenExactlyOnce(t *testing.T) {
 	var files []*scan.File
 	for i := range 200 {
@@ -187,5 +216,39 @@ func TestEveryFileIsWrittenExactlyOnce(t *testing.T) {
 	}
 	if len(seen) != len(files) {
 		t.Errorf("laid out %d files, had %d", len(seen), len(files))
+	}
+}
+
+// ".partNNN.tar" pushed a long directory name past 255 bytes, failing the write on every rerun
+func TestNamesKuraLengthensStillFitTheFilesystem(t *testing.T) {
+	if got := FitName("storage/Music", ".part001.tar"); got != "storage/Music.part001.tar" {
+		t.Errorf("a name with room to spare changed: %q", got)
+	}
+
+	long := strings.Repeat("d", 249)
+	run := "[" + strings.Repeat("a", 200) + " .. " + strings.Repeat("b", 200) + "]"
+	hangul := strings.Repeat("사", 84) // 252 bytes, three to a character
+	names := map[string]bool{}
+	for _, item := range []string{
+		"/storage/" + long + "/",
+		"/storage/" + long + "x/",
+		"/storage/" + run + "/",
+		"/storage/" + hangul + "/",
+	} {
+		for part := 1; part <= 2; part++ {
+			name := containerName(1, item, part)
+			for _, c := range strings.Split(name, "/") {
+				if len(c) > maxNameLen {
+					t.Errorf("%q has a %d-byte component", name, len(c))
+				}
+				if !utf8.ValidString(c) {
+					t.Errorf("%q was cut inside a character", c)
+				}
+			}
+			if names[name] {
+				t.Errorf("two containers share the name %q", name)
+			}
+			names[name] = true
+		}
 	}
 }

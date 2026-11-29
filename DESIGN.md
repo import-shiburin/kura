@@ -18,8 +18,9 @@ Nothing in that says tape.
 
 Everything above the `volume` package — planning, packing, the catalog,
 generations, tombstones, encryption, verification scheduling — is medium-
-agnostic and stays that way. A backend supplies six things: capacity, mount,
-write, read, unmount, health.
+agnostic and stays that way. A backend supplies what `volume.Volume` names:
+put, get, list, sync and close. Health needs the device rather than the mount
+(§8.1), and comes with the backend that has one.
 
 | | LTO / LTFS | BD-R · M-DISC | Rotating disk |
 |---|---|---|---|
@@ -109,6 +110,8 @@ work and know how to proceed, and nothing more.
   "kdf":        "argon2id",
   "kdf_params": { "salt": "…", "m": 262144, "t": 3, "p": 4 }
 }
+// a plain archive carries "encrypted": false and none of the cipher fields;
+// they arrive with encryption, which is not built
 
 // kura.volume.json — this cartridge alone
 {
@@ -174,8 +177,8 @@ Losing `generation` and `written` from the header costs nothing that mattered.
 They were there so twenty encrypted cartridges would not be twenty identical
 bricks — and the generation directories answer that better, because how far a
 cartridge has been written is now readable from a *listing*, with no read and
-nothing unlocked. The activity timeline that §3.1 already accepted leaking is
-leaked in exactly the same measure, by names instead of by fields.
+nothing unlocked. The activity timeline is leaked in the same measure, by names
+instead of by fields.
 
 **This was one object, and splitting it fixed a data-availability bug.** The
 archive ID is minted once for the archive; it is not something a volume write
@@ -191,17 +194,17 @@ write mid-flight; no in-process test had reason to look.
 Two things follow from the split. The identity is persisted to the catalog
 before any object is written, so an interrupted run resumes with the identity it
 started with. And because the identity is now an object of its own, **any volume
-can hand it back** — a catalog that has lost the ID adopts the medium's rather
-than minting a second identity for an archive that already has one, which is the
-"medium is the authority" rule of §11 applied to identity itself.
+can hand it back**: `verify` and `restore` on a catalog that lost its ID take the
+medium's word, and `write` takes the plan's, which names the archive it was made
+for, so `Reconcile` refuses any cartridge of another. Nothing mints a second
+identity for an archive that already has one.
 
 The `archive` field is repeated in the volume header on purpose. It is redundant
 against the archive header, and that redundancy is what lets the two be
 cross-checked: a cartridge carrying pieces of two archives is *corrupt*, which
 is a different problem from *foreign* and sends the operator somewhere else.
 
-**The KDF salt is per archive.** §3.1 previously left this open, and the split
-settles it: it has to be per archive, or an object migrated between volumes
+**The KDF salt is per archive.** The split settles it: it has to be per archive, or an object migrated between volumes
 could not be decrypted from its own record — which is exactly what §9.1 requires
 of ciphertext migration. Being byte-identical on every volume is therefore a
 property to preserve rather than an accident. The salt must be plaintext; a
@@ -211,11 +214,6 @@ The cipher and KDF identifiers are what let the format outlive its own
 algorithms: **reading dispatches on what the header declares, writing always uses
 the current default.** That matters more here than in most formats, because this
 medium cannot be re-encrypted in place.
-
-`generation` and `written` are the one judgement call. Strictly they leak an
-activity timeline. Without them, twenty encrypted cartridges are twenty
-identical bricks and you cannot tell which is newest without unlocking each —
-which was the entire reason for a header.
 
 The archive header is stamped before the volume header, so an interruption
 between the two leaves a cartridge whose identity is known and whose volume
@@ -263,7 +261,8 @@ encryption setting**.
 An earlier draft argued that because a tarball hides its members' names,
 encrypting should push the threshold up until everything was containerised. That
 was wrong — it reached for the expensive instrument. Measured against the real
-archive (1,443,034 files under 1 MB, 135.02 GB):
+archive (1,443,034 files under 1 MiB, 135.02 GB; 1 MB is 10^6 bytes, so 1,792 of
+them are in fact stored as objects):
 
 | Hiding 1.44 M filenames via… | Overhead | Of tarred data |
 |---|---|---|
@@ -272,23 +271,31 @@ archive (1,443,034 files under 1 MB, 135.02 GB):
 | manifest: random ID per file | **23 MB** | 0.017% |
 
 ~90× cheaper, because 78% of these paths exceed tar's 100-byte name field and
-need a GNU long-name entry, while the path is already stored in the catalog and
+need a long-name entry, while the path is already stored in the catalog and
 the ID is the only new field.
+
+Measured again against the header the writer actually builds (PAX, with the
+file's nanosecond mtime), real paths cost **2.59 GB** and ID-named members the
+same: every member already carries an extended header for its mtime, so the
+name no longer decides whether there is one.
 
 So the two mechanisms separate cleanly:
 
-- **Tar buys write speed** — 1.65 M objects collapse to 210 k. Costs 2.11 GB,
-  which is 1.6% of the tarred data but **0.007% of the 31 TB archive**.
+- **Tar buys write speed** — 1.65 M objects collapse to 210 k. Costs 2.59 GB,
+  which is 1.9% of the tarred data but **0.008% of the 31 TB archive**.
 - **Random IDs buy privacy** — 23 MB, applied to every object.
 
 They compose without interfering, and the encrypted and plain layouts stay
 structurally identical, which is worth a great deal when the test suite covers
 both. One optimisation: when encrypting, tar members can be named by their IDs
-rather than paths, halving container overhead to 1.11 GB.
+rather than paths. With the writer's nanosecond mtimes that saves nothing; with
+whole-second mtimes it would cut container overhead from 1.17 GB to 1.11 GB.
 
 ### 4.1 Grouping rule
 
-A subtree that fits within the cap becomes one tarball. When it does not,
+A subtree that fits within the cap (`-max-group`) becomes one item for the
+packer: its small files go into containers of up to `-tar-max` of source data
+each, and the rest stay objects of their own. When it does not,
 **merge consecutive siblings into runs of ≤ cap in name order**, recursing only
 into children that individually exceed the cap.
 
@@ -299,8 +306,18 @@ produced 107,051 tarballs, 99,492 of them under 10 MB. With it, 4,298.
 When a single directory's own files exceed the cap they chunk in name order.
 Membership is fixed at write time and never revisited, so boundaries never shift
 retroactively — new files go into new tarballs in a later generation. Names carry
-the generation (`<dir>.g0003.part001.tar`) so a later chunking of the same
-directory cannot collide.
+the generation (`containers/g0003/<dir>.part001.tar`) so a later chunking of the
+same directory cannot collide.
+
+A container named after its directory can come out longer than any name the
+source holds: `.part001.tar`, or a run's `[first .. last]`, lands on a component
+that may already be near the 255-byte limit. On the real archive the longest came
+to 244 bytes at the default 200 GB group and 306 at 50 GB, and one over the limit
+failed the write after earlier containers were placed. A component that would
+not fit is cut and tagged with a digest of the whole (`plan.FitName`), so names
+that differ only past the cut stay apart; refusing instead would mean renaming
+the tree to archive it. A fragment's `.partNNN` and a restore's `.kura-partial`
+lengthen a name the same way and go through the same function.
 
 ---
 
@@ -327,13 +344,36 @@ records would resurrect the path. This was a real bug in the planner, caught by
 Deletion detection must also run over live paths only, or a file removed three
 cycles ago is reported as newly deleted forever.
 
+**A root that yields none of the archive's files is refused**, not recorded as
+deleted. A source that failed to mount leaves its mount point behind as an empty
+directory, which walks without an error, so every record under it became a
+deletion and both `plan` and `write` exited 0. `plan` now stops when nothing the
+archive holds under some root was found there, in place or moved, or when the
+archive holds files under no root given; `-allow-empty-root` is the way past.
+`-force` is not reused for it, because passing that to abandon a cycle would
+disarm this as well.
+
+A share-of-deletions threshold was the other candidate, and measurement rules it
+out: the real archive's largest top-level directory holds 33.1% of its files,
+and the regenerable-tree exclusion drops 33%, so any threshold either misses a
+failed child mount of that size or refuses the exclusion.
+
+The rule above does not catch a child mount failing under a root that still has
+other files, and no test of the directory can: a service that writes into the
+bare mount point fills it again. So each plan remembers the mount points below
+the roots that it found files under (`source-mounts.json` in the workdir), and
+the next one refuses, before it scans, when one of them is not a mount point
+now. It looks where this run reads the path, which also catches a snapshot root
+whose child dataset the snapshot does not contain. `-allow-empty-root` is the
+way past this too. Only mount points holding scanned files count, so an
+excluded one, or an automount the walk never entered, is never missed.
+
 **Who writes the tombstone.** The scan finds deletions and the writer records
 them, so the paths travel in the plan file: nothing else survives between the
 two, and the scan's own `Delta` does not reach `write`. This was missing for
-long enough to be worth naming — `deleted_gen`, `Tombstoned`, `GoneBy` and
-`At` were all built and all tested against records whose `deleted_gen` the tests
-set by hand, so the reading half looked complete while no producer existed at
-all. `at-gen` listed files deleted generations ago and a restore of the newest
+long enough to be worth naming: `deleted_gen` and `At` were built and tested
+against records whose `deleted_gen` the tests set by hand, so the reading half
+looked complete while no producer existed at all. `at-gen` listed files deleted generations ago and a restore of the newest
 generation recreated them. Found by the end-to-end suite; every unit test that
 touched tombstones supplied its own.
 
@@ -356,26 +396,19 @@ older volume is damaged, the file is unavailable for generations 1–4 and fine
 from 5 onward. Marking the record rather than the path gives that for free,
 because a record already covers a generation range.
 
-```go
-// Lost records that a version's bytes are no longer retrievable.
-type Lost struct {
-    Gen    int    // when this was recorded
-    Reason string // "media" | "reclaimed"
-    Detail string // "LTO007 unreadable during verify 2026-09-03"
-}
-```
+`catalog.Lost` carries the generation that recorded it, a reason and a detail
+(*"LTO007 unreadable during verify 2026-09-03"*).
 
 **A lost record is never removed.** It still carries the size, the digest, the
 generations it covered and the volume it was on — which is what lets `at-gen`
 report *"1,247 objects unavailable"* instead of quietly returning a short tree,
 and what lets the content be recognised if it ever turns up again.
 
-The two reasons differ in a way that matters to whoever reads the report:
-`reclaimed` was chosen, `media` was suffered. Never collapse them into one flag.
-They also differ in reversibility — a reclaimed volume has been erased, whereas
-a `media` marker is a *current assessment* and can be cleared if the object
-later reads successfully. That is the payoff of the retry ladder in §8.1: a
-different drive succeeds, the marker comes off.
+The reason is `media` until `reclaim` exists, which adds `reclaimed`. Never
+collapse the two into one flag: `reclaimed` is chosen and permanent, while
+`media` is suffered and a *current assessment* that comes off when the object
+later reads. That is the payoff of the retry ladder in §8.1: a different drive
+succeeds, the marker comes off.
 
 Four consequences for the queries, and the first is the useful one:
 
@@ -394,7 +427,7 @@ Four consequences for the queries, and the first is the useful one:
 
 Markers are set by `verify` when a read fails, by `reclaim` for history
 deliberately not carried forward, and left in place by `repair` for whatever it
-could not re-source.
+could not re-source. Neither `reclaim` nor `repair` is built yet.
 
 ---
 
@@ -432,10 +465,11 @@ restored after a real edit must not be missed.
 ### 6.1 Matching
 
 Tiered size → sampled digest → full digest, the same shape rmlint and jdupes
-use. Default confirms against a whole-file digest, following jdupes' rule of
+use. Every match is confirmed against a whole-file digest, following jdupes' rule of
 never declaring a match on a partial hash alone — the sampled digest covers size
-plus the first and last mebibyte, so two files differing only in the middle
-collide, which for a move means restoring the wrong bytes under the right name.
+plus the first mebibyte and, past 2 MiB, the last, so two files differing only in
+the middle collide, which for a move means restoring the wrong bytes under the
+right name.
 
 The match pool includes tombstoned records, so content deleted generations ago
 and re-added today costs a catalog line rather than a write.
@@ -505,8 +539,6 @@ fails with EIO, by which point every layer beneath has already given up and the
 data is gone.
 
 So the tool's entire error story is *detect, report, migrate* — never repair.
-Worth stating plainly in the README, because "backup software" invites the
-opposite assumption.
 
 The one exception, and the only correction capability that could ever exist
 here, is **parity we add ourselves**, above the filesystem (see the table
@@ -520,10 +552,8 @@ Three channels, and only the first is precise:
    TapeAlert, and MAM for tape; SMART for a disk. These carry the corrected-
    error counts the filesystem hides. They require the *device* alongside the
    mount — so a backend needs both paths, plus raw device access and usually
-   elevated privileges. Until that is built, `Health` returns `StatusUnknown`
-   for every real backend and `StatusDegrading` never fires. *Unverified:*
-   whether the drive will answer LOG SENSE while LTFS holds it mounted; if not,
-   read the counters at mount and unmount instead.
+   elevated privileges, and none of it is built. Whether the drive answers LOG
+   SENSE while LTFS holds the mount is an assumption (CLAUDE.md).
 
 2. **Retry counts from our own verify pass.** Filesystem-level, free, needs no
    privileges. A volume that needed three retries this scrub and none the last
@@ -542,7 +572,7 @@ Which makes the scrub schedule load-bearing rather than hygienic: channels 2 and
 3 only exist if verification runs regularly, and without any of the three there
 is no early warning at all.
 
-`StatusDegrading` is therefore a **migration trigger, not a repair signal**. A
+Degradation is therefore a **migration trigger, not a repair signal**. A
 volume whose numbers are worsening is still fully readable *today*, and copying
 it to fresh media now is the whole remedy. Miss the window and the option is
 gone. This is the media-retirement path in §9.1.
@@ -604,7 +634,8 @@ directly from dar. The catalog is already written to every volume, but once per
 volume — so damage to the region holding it costs that volume's index. It is
 small; write it two or three times at separated points on the medium. Nearly
 free, and it protects the one structure whose loss makes everything else on the
-volume unreadable.
+volume unreadable. Built: two adjacent copies per write; separating them needs
+control over position that the volume interface does not expose.
 
 **b. `kura repair --volume X` — re-source from the live tree.** This is the
 mechanism restic and borg both fall back on ("rerun the backup and it may heal"),
@@ -637,9 +668,10 @@ keeping a second copy, which the tool already supports — a second archive UUID
 over the same source, with its own volume set. Media failures are independent
 between the two, and recovery is a single mount.
 
-One thing already in place: the catalog is written to every volume, so the most
-critical structure in the archive is the one thing that already has thirteen
-copies.
+One thing already in place: every volume carries the catalog as it stood when
+that volume was written, so the copy on the cartridge written last covers every
+volume and each earlier copy an earlier state of the archive. `verify` reads the
+copies back; nothing yet loads records from one (§10.3).
 
 Storing files as individual objects rather than one large container also bounds
 the blast radius — damage costs the objects it touches, not everything after
@@ -712,31 +744,17 @@ recovery one.
 
 ## 10. Interface
 
-One binary, subcommands:
+One binary, subcommands with one-dash flags; `kura help` lists what is built.
+Planned and not built: `init` (§3.3), `forget`, `reclaim` and `erase` (§9),
+`repair` (§8.1), and a catalog rebuilt from the volumes when the workdir is lost
+(§10.3).
 
-```
-kura init     --source /storage --encrypt=contents
-kura plan     --snapshot auto-2026-09-02
-kura write    --volume LTO014        # one volume, then exits
-kura verify   --volume LTO007        # or --overdue
-kura restore  --at-gen 7 --into /restore
-
-kura forget   --keep-last 6          # catalog only, reversible
-kura reclaim  --volume LTO00001      # prices the options, then moves media
-kura repair   --volume LTO007        # re-source a damaged volume from the tree
-kura erase    --volume LTO00001      # the one irreversible step
-
-kura volumes                         # inventory, free space, health, last verified
-kura history                         # generations, dates, volumes
-kura catalog  --rebuild-from-volume  # bootstrap with no local DB
-```
-
-**One volume per invocation, then exit.** State lives in the catalog, so the next
+**One volume per invocation, then exit.** State lives in the workdir, so the next
 volume can be days later with the drive powered off in between — which is the
 failure mode that made the old `tar -M` scripts painful. Emitting a shell script
 was considered and dropped: once encryption, random IDs, catalog reconciliation
 and digest verification are in scope, a script cannot express the work.
-`--dry-run` covers the auditability a script would have bought.
+`plan -dry-run` and the plan file cover the auditability a script would have bought.
 
 For a workflow with day-long pauses, **being told when to act matters more than
 having somewhere to look**. A pluggable notifier earns its place before any GUI.
@@ -747,8 +765,8 @@ over SSH.
 ### 10.1 Reaching the medium: `-mount`, and `-device` for tape alone
 
 `-drive` was the first name for the path a volume is mounted at, and it was
-wrong in both directions. Every other flag names the value it takes — `-plan` a
-plan file, `-catalog` a catalog, `-into` a directory — while `-drive` named the
+wrong in both directions. Every other flag names the value it takes — `-root` a
+tree, `-workdir` a workdir, `-into` a directory — while `-drive` named the
 hardware at the far end of its argument, and this document uses "drive" for the
 machine throughout (§8.1: "try a different drive"). One word was carrying two
 things, and the one it was attached to was the one it did not mean.
@@ -764,7 +782,8 @@ alone.
 
 One rule covers it: **whoever mounted it unmounts it.** `-eject` alongside
 `-mount` is refused rather than obeyed, because kura did not make that mount and
-will not take it away.
+will not take it away. Only `-mount` is built so far; `-device` and `-eject` are
+not.
 
 **`-mount` is checked against the kernel's mount table**, and a path that is not
 the root of a mounted filesystem is refused. This is the one input error nothing
@@ -780,8 +799,8 @@ they actually did.
 `/proc/self/mountinfo` is the authority rather than comparing `st_dev` against
 the parent directory: a bind mount shares its device number with what it binds,
 so the `st_dev` test would refuse a real mount, and mountinfo yields the
-filesystem type in the same read — which is what §10.1 needs anyway to tell
-`fuse.ltfs` from ext4.
+filesystem type in the same read — which choosing a `Sync` will need anyway, to
+tell `fuse.ltfs` from ext4.
 
 The escape hatch is `-allow-any-dir`, and it is **not registered as a flag** —
 it is stripped from argv before parsing, so no help text mentions it. That is
@@ -807,24 +826,25 @@ which is the one case where kura may run a mount itself.
 **Reading the fstype of an existing mount is a different act.** Refusing to
 probe a raw device is refusing to guess; reading `/proc/self/mountinfo` for a
 mount the kernel already made is reading a fact. kura needs that fact, because
-`Sync` on `fuse.ltfs` is an index flush and on ext4 it is fsync — the wrong one
-costs either an hour of fsyncs across 1.66 M objects, guarding against damage
-the mandatory verify pass catches anyway, or an index that never reaches the
-tape. *Unverified:* that mountinfo reports LTFS as `fuse.ltfs`; one
-`findmnt -o SOURCE,FSTYPE,MAJ:MIN /mnt/lto` against a mounted cartridge settles
-it.
+`Sync` on `fuse.ltfs` is an index flush, expected to be the `ltfs.sync` extended
+attribute, and on ext4 it is fsync: the wrong one costs either an fsync per
+object (§4) or an index that never reaches the tape. That mountinfo reports LTFS
+as `fuse.ltfs` is an assumption (CLAUDE.md). None of this dispatch is built: the
+type is parsed only to name the filesystem in a refusal, and every command
+drives the mount with the directory backend, whose `Sync` is fsync whatever the
+mount.
 
-**Which is why there is no `--backend` flag.** The sketch above carried one and
-it is gone: `-mount` plus the fstype answers it, `-device` implies LTFS, and
-there was never a third option to choose between.
+**Which is why there is no `--backend` flag**, though the first sketch carried
+one: `-mount` plus the fstype answers it, `-device` implies LTFS, and there was
+never a third option to choose between.
 
 **Finding the device from the mount does not work, and does not need to.** For a
 block filesystem mountinfo gives a real `major:minor` and source; a FUSE mount
 gets an anonymous `0:N` and a source string of the daemon's choosing, so the
-route fails precisely where a device is wanted. sysfs does work: both
+route fails precisely where a device is wanted. sysfs should work: if
 `/sys/class/scsi_tape/nst0/device` and `/sys/class/scsi_generic/sgN/device` are
-symlinks to the same SCSI `H:C:T:L` address, so two readlinks and a comparison
-pair a tape node with its sg node. A host with one drive has nothing to
+symlinks to the same SCSI `H:C:T:L` address (an assumption, CLAUDE.md), two
+readlinks and a comparison pair a tape node with its sg node. A host with one drive has nothing to
 disambiguate, which leaves `-device` an override for a host with two rather than
 something an operator types.
 
@@ -847,12 +867,11 @@ entirely self-consistent. `volumes` listed it without comment. There is no
 later check that could have found it, which is why this one has to run before
 the first object is placed.
 
-So the plan records what it was computed against, in three optional fields:
+So the plan records what it was computed against, in two fields:
 
 | Field | Purpose |
 |---|---|
-| `catalog` | absolute path — the default for `-catalog`, so the pair is named once |
-| `archive` | the archive that catalog belonged to; empty until the archive has been written to once |
+| `archive` | the archive the plan was made for, named from its first cycle on, since `plan` mints it |
 | `id` | this plan, distinct from every other |
 
 **Not a fingerprint of the catalog file.** The obvious check — hash the catalog
@@ -862,30 +881,37 @@ every volume, so volume 2 of a plan legitimately meets a different file than
 the plan was built from. What has to match is the *lineage*, which is the
 archive, and the *cycle*, which is the plan.
 
-**Two checks, because one does not reach.** The archive comparison is exact but
-blind during an archive's first cycle: a plan made against an empty catalog has
-no archive ID to carry, and that is precisely when two fresh archives look
-alike. So `GenerationInfo` gains a `plan` field — whichever plan wrote a
-generation's first volume is named in the timeline, and the rest of that cycle
-has to be the same plan. That also catches the ordinary version of the mistake,
-which is not two archives at all but two plan files for one cycle: re-planning
-only advances the generation once a volume of the current one has landed.
+**Two checks, because each catches what the other cannot.** The archive
+comparison catches a plan carried into another archive. It cannot tell apart
+two plan files for one cycle, which is the ordinary version of the mistake: so
+`GenerationInfo` gains a `plan` field — whichever plan wrote a generation's
+first volume is named in the timeline, and the rest of that cycle has to be the
+same plan. Re-planning only advances the generation once a volume of the
+current one has landed.
 
-**An absent field is a check that does not run, never one that fails.** All
-three are optional so an older plan file still works, and both sides of the
-cycle comparison can be missing. Getting this wrong strands a cycle halfway
-through on nothing but a version difference — which the first draft did, caught
-by `TestPlanWithoutIdentityIsNotRefused`. The same rule is what keeps an
-interrupted *first* write resumable: the archive ID is persisted before the
+**`write` takes no plan argument**: the plan lives in the workdir (§10.3), so a
+`plan.json` copied in by hand is the only road left to a crossed pair, and these
+two checks are what refuse it.
+
+**A missing field is a mismatch, not a skipped check.** `plan` writes both into
+every plan, so one without them is refused like a plan from another archive or
+cycle. This reverses the first rule, under which an absent field was a check
+that did not run, so that plans from older builds kept working; with nothing
+deployed, that tolerance protected no plan and let one with no identity past
+every check. Two states legitimately lack a field, and both are on the
+catalog's side. An interrupted *first* write persists the archive ID before the
 first object, so that catalog names an archive while holding no records and no
-timeline entry, and any check strict enough to refuse it would re-create the
-orphaned-cartridge bug §11 exists to prevent.
+timeline entry: the cycle check asks only that no timeline entry names a
+*different* plan, since demanding one that names this plan would refuse that
+catalog and re-create the orphaned-cartridge bug §11 exists to prevent. And a
+catalog that lost its archive ID is repaired by `ensureArchiveID` after the
+check, so the archive comparison runs only when the catalog names one.
 
-**The plan is also a third source of archive identity**, after the medium and
-before minting. `ensureArchiveID` prefers the loaded volume, because the medium
-is the authority; but a catalog lost entirely, with a blank cartridge in the
-drive, previously minted a second identity for an archive that already had one.
-The plan remembers.
+**The plan is where `write` gets archive identity for a catalog that lost it.**
+`ensureArchiveID` first read the loaded volume, then the plan, and minted as a
+last resort; but `plan` names the archive in every plan, so the medium either
+agreed with the plan or was foreign, and minting was unreachable. It now takes
+the plan's ID, and `Reconcile` refuses a cartridge of any other archive.
 
 ### 10.3 The workdir: the operator names no state at all
 
@@ -896,18 +922,13 @@ question it did not ask is why they were naming it at all.
 took `-catalog`, and that leaked an internal artifact into the interface three
 ways at once. The operator became responsible for a file they cannot usefully
 read or repair. Container staging silently landed in whatever directory the
-catalog happened to sit in — `StageDir: filepath.Dir(catalogPath)`, a coupling
-nobody chose. And two independent path arguments could name state belonging to
+catalog happened to sit in, a coupling nobody chose. And two independent path arguments could name state belonging to
 two different archives, which is the failure §10.2 exists to catch.
 
-So there is **one directory per archive**, and the commands take that:
-
-```
-/var/lib/kura/<archive-id>/       $KURA_HOME overrides the root
-  catalog.jsonl.gz                the index
-  plan.json                       the current cycle
-  stage/                          containers, assembled before being placed
-```
+So there is **one directory per archive**, `/var/lib/kura/<archive-id>/`
+(`$KURA_HOME` overrides the root), holding the catalog, the current plan, the
+container staging area and the rest `workdir.go` names, and the commands take
+that:
 
 | | |
 |---|---|
@@ -930,15 +951,25 @@ need a registry, and could not name a brand-new archive at all.
 **The archive ID is now minted by `plan`, not by the first write.** This is a
 reversal, and it is forced: a workdir named by its archive needs that name
 before `plan` can place a single file, and `plan` runs before any cartridge
-exists. It costs nothing that was being relied on. The medium stays the
-authority — `ensureArchiveID` still prefers what the loaded volume says, and
-takes the plan's ID only when the catalog has none, ahead of minting a second
-identity for an archive that already has one. If anything the
+exists. It costs nothing that was being relied on: a catalog that lost its ID
+takes the plan's (§10.2). If anything the
 interrupted-first-write hazard shrinks: the ID reaches a file on disk before
-any object is written rather than during the write that might be killed.
+any object is written rather than during the write that might be killed. What
+it changes is a workdir lost outright. Planned again without `-archive`, it
+mints a new archive and refuses the old one's cartridges as foreign.
+`kura plan -archive <id>`, with the ID read off any cartridge's
+`kura.archive.json`, keeps the identity, and only that.
 
-**A workdir is still a cache.** DESIGN §11 is unchanged: delete the directory
-and it rebuilds from any cartridge the archive owns.
+**A workdir is meant to be a cache, and is not one yet.** Nothing loads records
+from a cartridge: `verify` reads each volume's current catalog copies only to
+check them, and a rebuild from the volumes is not built. So `-archive` brings back the identity and nothing else: `plan`
+starts that archive over at generation 1 and numbers volumes from the start
+again, the next blank cartridge is stamped with an ID one on the shelf already
+has, and `verify` refuses the old cartridges as volumes this catalog did not
+write. Every command but `plan` stops without a workdir. Until a rebuild exists,
+the workdir holds the only index kura can use. A rebuild has to merge, too: each
+cartridge carries the catalog as of its own write, so only the one written last
+describes every volume.
 
 **`plan` refuses to replace a part-written cycle.** While the operator named
 the plan file, overwriting one was their own doing; now that kura owns it, a
@@ -951,11 +982,18 @@ is how an operator reconsiders before committing media, and a plan every volume
 of which is written is a finished cycle with nothing left to strand. `-force`
 is the way past it.
 
+A plan that cannot be read counts as part written, since it may be one; `-force`
+is still the way past. It was once taken as nothing to protect, which made a
+`plan.json` cut short by a crash switch the refusal off. The file is now written
+to a temporary and renamed, like the catalog, so kura never leaves one half
+written itself.
+
 ---
 
 ## 11. Startup reconciliation
 
-The medium is the authority; the local database is a cache.
+The medium is the authority; the local database is meant to be a cache, and
+is not one yet (§10.3).
 
 | State | Meaning | Action |
 |---|---|---|
@@ -964,7 +1002,11 @@ The medium is the authority; the local database is a cache.
 | DB ahead | A previous write did not complete, or an older volume was inserted | **Stop.** These need opposite responses |
 | Divergent | Both advanced from a common ancestor | **Stop.** Requires explicit merge |
 | Foreign | Different archive UUID | Refuse, and name the archive it belongs to |
-| Blank | No header | Offer to initialise, with confirmation |
+| Blank | No header | Stamp it as the volume the plan names, without asking |
+
+Built so far: Match, Foreign and Blank. Volume ahead stops with an error rather
+than adopting, and DB ahead and Divergent are not detected: a written cartridge
+older than the catalog is taken as an append.
 
 ### 11.1 Pausing a write, and telling a pause from a crash
 
@@ -981,9 +1023,9 @@ failing on the first name it already used.
 What is new is the distinction. A crash and a pause leave the same medium
 behind, and they have earned opposite amounts of trust.
 
-**Stop after the object, never inside it.** The check sits between objects —
-including between the staging and the placing of a container — so whatever was
-in flight is finished and whole. Mid-object cancellation was considered for the
+**Stop after the object, never inside it.** The check sits between objects,
+before each one and before each container is staged, so whatever was in flight
+is finished and whole. Mid-object cancellation was considered for the
 sake of a faster stop and is wrong here: an object name is a pure function of
 its path, `Put` refuses to overwrite, and the medium never reclaims, so a
 half-written object that had to be abandoned would burn its own name. The price
@@ -994,20 +1036,17 @@ acknowledged immediately and names what it is waiting for. A second request
 stops at once and accepts being a crash.
 
 **Sync, then the marker.** The ordering is the whole guarantee. `Put` promises
-atomicity and `Sync` promises durability (DESIGN §8.1a), and a host that powers
+atomicity and `Sync` promises durability, and a host that powers
 off takes the page cache with it, so a pause flushes the volume *before* it
 records that it paused. The marker therefore cannot exist unless the bytes it
 describes are durable, which makes its presence exactly co-extensive with the
 thing a resume needs to believe. A crash has neither half.
 
-On tape that guarantee is only as good as `Volume.Sync`, which is not yet built
-and which §10.1 expects to be the `ltfs.sync` extended attribute — an assumption,
-not a measurement. If it turns out that LTFS only lands its index at unmount,
-then a pause on tape is durable at unmount and not before, and the honest shape
-of this changes: the marker would have to be written after the volume is
-released rather than after the flush, and "switch the host off" would become
-"eject first, then switch the host off". The file backend has no such doubt; its
-`Sync` fsyncs every object and then every directory that names one.
+On tape the guarantee is only as good as `Volume.Sync`, which is not built: that
+LTFS flushes its index on demand is an assumption (CLAUDE.md). If it lands only
+at unmount, the marker has to wait for the release, and "switch the host off"
+becomes "eject first". The directory backend's `Sync` fsyncs every object and
+every directory that names one.
 
 **The marker is local, and the medium carries no trace of it.** It lives in the
 workdir beside the plan and the catalog. Three reasons, in order of weight. The
@@ -1040,7 +1079,7 @@ And it is not free of consequences. An object name is a pure function of its
 path, so a resume that decides it cannot vouch for an object **cannot replace
 it** — there is no second name to write it under on this volume. All it can do
 is report the file, leave it out of the catalog, and let the next cycle put it
-on a different cartridge, which is what `resume-trust.nix` demands. The object
+on a different cartridge, which `resume-trust.nix` accepts. The object
 stays where it is, indexed by nothing, on media that never reclaims. That cost
 is forced for a crash, whose records died with the process. It is not forced for
 a pause, which saved them.
@@ -1054,16 +1093,11 @@ checking that the world has not moved under it.
 | the medium still holds each object at the recorded length | The marker describes the medium; if they disagree the marker is stale, whatever the reason |
 | each source still stats to the recorded size, ctime and inode | The host may have been off for a week. A changed source means the record would describe bytes that are no longer what that path holds |
 
-A gate that fails does not invalidate the marker — the other objects are still
-adopted. But it does not drop that object to the crash path either, and the
-reason is the same one that makes the crash path expensive. The object's name is
-a pure function of its path, `Put` will not overwrite it, and the medium never
-reclaims, so there is no second name on this volume to write a corrected copy
-under. Reading it back would only compare the medium with itself. So a refused
-object is **reported and left out of the catalog**, and the next cycle writes
-that file to a different cartridge — which is exactly what `resume-trust.nix`
-asks for. The bytes stay where they are, indexed by nothing, which is the price
-of the refusal and is why the gates are cheap `stat`s rather than guesses.
+A gate that fails does not invalidate the marker; the other objects are still
+adopted. Nor does it drop that object to the crash path: there is no second name
+to write a corrected copy under, and a read-back only compares the medium with
+itself. A refused object is **reported and left out of the catalog**, and the
+next cycle writes the file to another cartridge.
 
 The marker is gzipped JSONL, a header line then one line per object, for the
 reason the catalog is. It holds an entry per file, and the archive's largest
@@ -1075,12 +1109,9 @@ because a source stamp and a record both name the file; that duplication is
 therefore left alone rather than engineered away.
 
 A marker vouches for a prefix and says plainly what it could not vouch for.
-`-verify-resumed` re-reads the adopted objects and checks them against the
-digests the marker holds, for an operator who would rather pay twice; it is off
-by default because the mandatory verify is the same check, done once.
 
-A marker that cannot be read at all — a format from a newer build, a file whose
-tail a full disk took — is **ignored with a warning, never fatal.** It is an
+A marker that cannot be read at all — a format from a newer build, a file
+damaged after it was written — is **ignored with a warning, never fatal.** It is an
 optimisation over a path that still works, so a write must not be stopped by one.
 That is also why the header carries the number of objects in the stream: without
 it a truncated marker simply vouches for fewer objects, which looks exactly like a
@@ -1090,22 +1121,21 @@ shorter pause, and a file that lost its tail is a file whose middle is in doubt.
 hypothetical one.
 
 It must not write the catalog onto the medium. The copies are named
-`generations/gNNNN/catalog.NNN.jsonl.gz`, `writeCatalog` skips a name already
-present, and overwriting is an error — so a mid-volume copy would be the one the
-volume keeps, and the cartridge would end up indexing only what preceded the
-pause. That is the generation-numbering bug of §8.1a arriving by a different
-road. A paused volume carries no on-media index until it finishes, exactly as a
-crashed one does.
+`generations/gNNNN/catalog.NNN.jsonl.gz`, and each write of a generation takes a
+fresh block of copy numbers, so a mid-volume set would be superseded when the
+volume finishes; but on media that never reclaims space it would stay there,
+one set per pause, indexing a volume only part written. A paused volume carries
+no on-media index until it finishes, exactly as a crashed one does.
 
-It must not write the catalog locally either. `alreadyWritten` decides which
-volume `write` picks next by looking for records of this generation on it, so
-committing a paused volume's records would make the next run skip the cartridge
-it is meant to be finishing. The records belong in the marker, which is what the
-marker is: the writer's uncommitted `Result.Records`.
+It must not write the catalog locally either. Its records would say files are
+stored before the cartridge's own index lists them, and a `plan -force` that
+abandons the cycle would leave the next plan settling those files as unchanged.
+The records belong in the marker, which is what the marker is: the writer's
+uncommitted `Result.Records`.
 
 And the marker counts as a part-written cycle. `plan` refuses to replace a plan
-whose cycle is unfinished (§10.3), judged by whether any volume holds records of
-that generation — which a paused *first* volume does not. Without the marker in
+whose cycle is unfinished (§10.3), judged by whether the timeline lists any of
+its volumes as written — which a paused *first* volume's does not. Without the marker in
 that test, a pause followed by `kura plan` would quietly abandon a cartridge
 holding objects that nothing indexes and no plan can finish.
 
@@ -1116,20 +1146,14 @@ the cartridge, while the operator can still go and look at it: its objects are
 there, indexed by nothing, and the space does not come back. The files are safe,
 because nothing recorded them as stored and the new plan writes them again.
 
-Two smaller things fall out of the records living in the marker rather than the
-catalog, and both were found by building it. The files a run could not read are
-in the Result and nowhere else, so the marker has to carry them too or pausing a
-volume silently loses the one list that tells the operator what the next cycle
-owes a write. And the volume's inventory row counts only what the run that wrote
-it placed, so a cartridge finished from a marker that vouched for all but one of
-its objects was listed as holding that one object — on a real volume, most of a
-terabyte of under-reporting in the table an operator scrubs from. Objects carried
-rather than written now count towards the row and not towards the throughput
-figure, which are two different questions about the same bytes.
+Because the records live in the marker, it also carries the files the run could
+not read, or the next cycle's debt to them is lost with the pause; and the
+volume's inventory row is counted from the medium, so objects carried from a
+marker count towards it, though not towards the throughput figure.
 
 **`kura pause`.** A signal is the obvious trigger and not a sufficient one: the
 write that most needs pausing is the one running for four hours under a unit
-file or behind an SSH session that has already dropped, where there is no
+file or detached from the session that started it, where there is no
 terminal to press a key in. So there are two triggers and one predicate behind
 them. `SIGINT`, `SIGTERM` and `SIGHUP` all pause — `SIGHUP` included precisely
 because a dropped session is an unexpected halt today and a clean stop is
@@ -1137,15 +1161,15 @@ strictly better than dying dirty — and `kura pause` sets a flag in the workdir
 that the running write notices. Neither is a mode: a `write` that was never
 asked to stop behaves as it always did.
 
-A pause exits **75**. Not 0, because a script that reads success would advance
-to the next cartridge and leave this one half written; not 1, because a pause is
-not a failure and should not page anybody. `EX_TEMPFAIL` is the meaning wanted —
-try again later — and it is the same code whether a signal or the flag asked for
-the stop, which a signal-derived 130 could not be.
+A pause exits non-zero, so a script that reads success never advances to the
+next cartridge with this one half written. It exited 75, `EX_TEMPFAIL`, to tell a
+pause from a failure without the message; nothing reads exit codes beyond zero,
+so the report says which, and a second signal's exit is non-zero too.
 
 `verify` and `restore` stop on the same signals and need none of this apparatus.
-Neither has anything to commit: `verify` only reads, and `restore` writes each
-file through a temporary and a rename, so a stop leaves a correct subset of the
+Neither leaves anything half done: `verify` reads the medium and saves the
+catalog once at the end, and `restore` writes each file through a temporary and
+a rename, so a stop leaves a correct subset of the
 tree and a re-run simply does it again. They cancel their context and say where
 they got to. `plan` is deliberately left out — a cold scan is 35 minutes and
 persists nothing mid-flight, so a clean stop there can only lose the scan; a

@@ -7,10 +7,6 @@ import (
 	"testing"
 )
 
-// TestHasherMatchesSampleHash is the property the writer depends on. It records
-// the sampled digest from the stream it is already sending to the medium; the
-// next cycle recomputes it with SampleHash from the file on disk. If the two
-// ever disagreed, every file in the archive would look renamed.
 func TestHasherMatchesSampleHash(t *testing.T) {
 	dir := t.TempDir()
 	rng := rand.New(rand.NewSource(5))
@@ -38,8 +34,7 @@ func TestHasherMatchesSampleHash(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Feed it in awkward chunks: the writer's reader hands over whatever
-		// the filesystem gives it, never a single tidy block.
+		// in uneven chunks, as a reader hands them over
 		h := NewHasher(int64(size))
 		for off := 0; off < size; {
 			n := min(1+rng.Intn(3*sampleWindow/2), size-off)
@@ -67,9 +62,6 @@ func TestHasherMatchesSampleHash(t *testing.T) {
 	}
 }
 
-// TestHasherRejectsAShortStream guards the catalog against a digest computed
-// over fewer bytes than the record claims. Both digests encode the length, so a
-// truncated read would otherwise be recorded as a valid checksum of a lie.
 func TestHasherRejectsAShortStream(t *testing.T) {
 	h := NewHasher(100)
 	h.Write(make([]byte, 60))
@@ -84,9 +76,7 @@ func TestHasherRejectsAShortStream(t *testing.T) {
 	}
 }
 
-// TestHasherMemoryIsBounded keeps the trailing window a ring rather than a
-// growing buffer: the archive holds 513 files over 10 GiB, and the writer runs
-// several in parallel.
+// the archive holds 513 files over 10 GiB
 func TestHasherMemoryIsBounded(t *testing.T) {
 	const size = 20 * sampleWindow
 	h := NewHasher(size)
@@ -96,5 +86,22 @@ func TestHasherMemoryIsBounded(t *testing.T) {
 	}
 	if cap(h.tail) > sampleWindow {
 		t.Errorf("tail buffer grew to %d bytes, want at most %d", cap(h.tail), sampleWindow)
+	}
+}
+
+// SampleBytes counted a file between one and two windows as read in full
+func TestSampleBytesIsWhatSampleHashReads(t *testing.T) {
+	for size, want := range map[int64]int64{
+		0:                  0,
+		4096:               4096,
+		sampleWindow:       sampleWindow,
+		sampleWindow + 1:   sampleWindow,
+		2 * sampleWindow:   sampleWindow,
+		2*sampleWindow + 1: 2 * sampleWindow,
+		10 * sampleWindow:  2 * sampleWindow,
+	} {
+		if got := SampleBytes(size); got != want {
+			t.Errorf("SampleBytes(%d) = %d, SampleHash reads %d", size, got, want)
+		}
 	}
 }

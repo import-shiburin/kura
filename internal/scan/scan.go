@@ -1,10 +1,3 @@
-// Package scan walks the source trees and works out what has changed since the
-// last generation.
-//
-// It is the read-only half of a cycle: nothing here touches media or the
-// catalog on disk. The output is a Delta — what is new, what changed, what can
-// be recorded against bytes already written, and what has gone away — which is
-// all the planner needs to decide what a cycle has to write.
 package scan
 
 import (
@@ -15,22 +8,15 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"syscall"
 )
 
-// Root is a directory to walk, optionally recorded under a different path.
-//
-// The two differ when reading from a filesystem snapshot. A ZFS snapshot lives
-// at /storage/.zfs/snapshot/<label>, and the label changes every cycle: scanned
-// as-is, every file would look new and the whole incremental scheme collapses.
-// Recording them under the live path keeps identity stable across cycles.
+// Root is a directory to walk, recorded under As when it is a snapshot (DESIGN §7).
 type Root struct {
 	Scan string // where to read from
 	As   string // what to call it in the catalog; empty means the same as Scan
 }
 
-// Canonical is the path prefix recorded in the catalog.
 func (r Root) Canonical() string {
 	if r.As != "" {
 		return r.As
@@ -38,12 +24,11 @@ func (r Root) Canonical() string {
 	return r.Scan
 }
 
-// rewrite maps a path under r.Scan to its canonical form.
 func (r Root) rewrite(path string) string {
 	if r.As == "" {
 		return path
 	}
-	return r.As + strings.TrimPrefix(path, r.Scan)
+	return filepath.Join(r.As, strings.TrimPrefix(path, r.Scan))
 }
 
 // ParseRoot accepts "path" or "path=canonical".
@@ -53,65 +38,41 @@ func ParseRoot(s string) (Root, error) {
 	if scan == "" {
 		return Root{}, fmt.Errorf("empty root")
 	}
+	if !filepath.IsAbs(scan) {
+		return Root{}, fmt.Errorf("%q: a root must be an absolute path", s)
+	}
 	r := Root{Scan: filepath.Clean(scan)}
 	if found {
 		as = strings.TrimSpace(as)
 		if as == "" {
 			return Root{}, fmt.Errorf("%q: empty canonical path after =", s)
 		}
+		if !filepath.IsAbs(as) {
+			return Root{}, fmt.Errorf("%q: the path to record it under must be absolute", s)
+		}
 		r.As = filepath.Clean(as)
 	}
 	return r, nil
 }
 
-// CanonicalRoots returns the catalog-facing prefix of each root.
-func CanonicalRoots(roots []Root) []string {
-	out := make([]string, len(roots))
-	for i, r := range roots {
-		out[i] = r.Canonical()
-	}
-	return out
-}
-
-// File is one entry found on disk during the walk.
 type File struct {
-	// Path is the canonical path: the file's identity in the catalog.
-	Path string
-	// Real is where the bytes actually are right now, set only when it differs
-	// from Path. Anything opening the file must go through OpenPath.
-	Real string
+	Path string // canonical: the file's identity in the catalog
+	Real string // where the bytes are, when not Path; open through OpenPath
 
 	Size    int64
 	ModTime int64
+	CTime   int64 // ns where ModTime is s (DESIGN §6)
 
-	// CTime is the inode change time, in nanoseconds. Unlike mtime it cannot be
-	// set by userspace, which makes it the only reliable signal that a file
-	// changed underneath a program that restored its mtime.
-	//
-	// Nanoseconds rather than seconds because that is exactly the case it has
-	// to catch: a rewrite in the same second as the previous scan is invisible
-	// at second granularity, which is the situation mtime already fails at.
-	CTime int64
+	Mode fs.FileMode
+	Ino  uint64
 
-	Mode  fs.FileMode
-	Link  string // symlink target
-	Dev   uint64
-	Ino   uint64
-	Nlink uint64
-
-	// HardLinkTo is set when an earlier entry in this scan already covers the
-	// same inode, so only one copy needs to reach media.
-	HardLinkTo string
-
-	// Hash is the sampled digest, filled in only when this run computed one.
-	Hash string
+	HardLinkTo string // the earlier path holding the same inode
+	Unreadable bool   // unknown, not absent: Diff must not tombstone what is beneath it
 }
 
 // IsRegular reports whether the entry carries data that must be written.
-func (f *File) IsRegular() bool { return f.Mode.IsRegular() && f.HardLinkTo == "" }
+func (f *File) IsRegular() bool { return f.Mode.IsRegular() && f.HardLinkTo == "" && !f.Unreadable }
 
-// OpenPath is where the file must be read from, which is not the same as its
-// catalog identity when scanning a snapshot.
 func (f *File) OpenPath() string {
 	if f.Real != "" {
 		return f.Real
@@ -119,24 +80,17 @@ func (f *File) OpenPath() string {
 	return f.Path
 }
 
-// Excluder decides which paths the walk skips.
-//
-// Patterns follow the same shapes the old tar scripts used:
-//   - a rooted path with no glob metacharacters excludes that path and its subtree
-//     (/storage/Archive)
-//   - a rooted path with metacharacters is matched against the full path
-//     (/storage/*/cache)
-//   - anything else is matched against the basename (*.tmp, lost+found)
+// Excluder patterns: a rooted literal path excludes its subtree, a rooted glob
+// matches the full path, anything else matches the basename.
 type Excluder struct {
 	prefixes []string
 	globs    []string
 	names    []string
 }
 
-var vcsNames = []string{".git", ".svn", ".hg", ".bzr", "CVS", ".gitignore", ".gitattributes"}
+var VCSPatterns = []string{".git", ".svn", ".hg", ".bzr", "CVS", ".gitignore", ".gitattributes"}
 
-// NewExcluder builds an Excluder from raw pattern strings.
-func NewExcluder(patterns []string, excludeVCS bool) *Excluder {
+func NewExcluder(patterns []string) *Excluder {
 	e := new(Excluder)
 	for _, p := range patterns {
 		p = strings.TrimSpace(p)
@@ -152,15 +106,11 @@ func NewExcluder(patterns []string, excludeVCS bool) *Excluder {
 			e.names = append(e.names, p)
 		}
 	}
-	if excludeVCS {
-		e.names = append(e.names, vcsNames...)
-	}
 	return e
 }
 
 func hasMeta(s string) bool { return strings.ContainsAny(s, "*?[") }
 
-// Match reports whether path is excluded.
 func (e *Excluder) Match(path string) bool {
 	for _, p := range e.prefixes {
 		if path == p || strings.HasPrefix(path, p+"/") {
@@ -181,11 +131,9 @@ func (e *Excluder) Match(path string) bool {
 	return false
 }
 
-// LoadPatterns reads one pattern per line, ignoring blanks and # comments.
+// LoadPatterns refuses a line the Excluder would read as something other than
+// it says, which would exclude more or less than asked, silently.
 func LoadPatterns(path string) ([]string, error) {
-	if path == "" {
-		return nil, nil
-	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -194,13 +142,30 @@ func LoadPatterns(path string) ([]string, error) {
 
 	var out []string
 	sc := bufio.NewScanner(f)
-	for sc.Scan() {
+	for n := 1; sc.Scan(); n++ {
+		if err := checkPattern(strings.TrimSpace(sc.Text())); err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", path, n, err)
+		}
 		out = append(out, sc.Text())
 	}
 	return out, sc.Err()
 }
 
-// Stats records what the walk saw, including what it had to skip.
+func checkPattern(p string) error {
+	switch {
+	case p == "" || strings.HasPrefix(p, "#"):
+		return nil
+	case strings.HasPrefix(p, "!"):
+		return fmt.Errorf("%q: there is no negation, every pattern excludes", p)
+	case !strings.HasPrefix(p, "/") && strings.Contains(p, "/"):
+		return fmt.Errorf("%q: a pattern without a leading / is matched against names, and no name holds a /", p)
+	}
+	if _, err := filepath.Match(p, ""); err != nil {
+		return fmt.Errorf("%q: %w", p, err)
+	}
+	return nil
+}
+
 type Stats struct {
 	Files     int64
 	Bytes     int64
@@ -210,18 +175,11 @@ type Stats struct {
 	Excluded  int64
 	Errors    int64
 
-	// SkippedRoots lists roots dropped as redundant, so the report can say so
-	// rather than silently scanning less than was asked for.
-	SkippedRoots []string
+	SkippedRoots []string // covered by another root
 }
 
-// dedupeRoots drops any root already covered by another.
-//
-// Passing both /storage and /storage/Music would otherwise walk the Music
-// subtree twice, and every file in it would be counted twice, packed onto two
-// volumes, and land in the catalog as a duplicate path. Symlinks are resolved
-// for the comparison only, so two names for one directory collapse too, while
-// the path actually recorded stays the one that was asked for.
+// dedupeRoots drops any root another covers. Symlinks are resolved for the
+// comparison only: the path recorded stays the one asked for.
 func dedupeRoots(roots []Root) (kept []Root, dropped []string) {
 	type entry struct {
 		root     Root
@@ -244,8 +202,7 @@ func dedupeRoots(roots []Root) (kept []Root, dropped []string) {
 		cleaned = append(cleaned, entry{r, resolved})
 	}
 
-	// Sorting by resolved path puts a parent immediately before its children.
-	sort.Slice(cleaned, func(i, j int) bool { return cleaned[i].resolved < cleaned[j].resolved })
+	sort.Slice(cleaned, func(i, j int) bool { return cleaned[i].resolved < cleaned[j].resolved }) // parents first
 
 	var keptResolved []string
 	for _, e := range cleaned {
@@ -266,10 +223,28 @@ func dedupeRoots(roots []Root) (kept []Root, dropped []string) {
 	return kept, dropped
 }
 
-// Walk visits every root and returns the entries that survive exclusion.
-//
-// Symlinks are recorded but never followed, so a link pointing back into the
-// tree cannot cause the walk to loop or double-count.
+// openRoot follows a symlinked root, which WalkDir would record as a link and
+// never enter.
+func openRoot(r Root) (Root, error) {
+	fi, err := os.Lstat(r.Scan)
+	if err != nil {
+		return r, fmt.Errorf("root %s: %w", r.Scan, err)
+	}
+	if fi.Mode()&fs.ModeSymlink == 0 {
+		return r, nil
+	}
+	target, err := filepath.EvalSymlinks(r.Scan)
+	if err != nil {
+		return r, fmt.Errorf("root %s: %w", r.Scan, err)
+	}
+	if r.As == "" {
+		r.As = r.Scan
+	}
+	r.Scan = target
+	return r, nil
+}
+
+// Walk fails on an unreadable root, and marks unreadable paths below one.
 func Walk(roots []Root, ex *Excluder, onErr func(string, error)) ([]*File, *Stats, error) {
 	stats := new(Stats)
 	var out []*File
@@ -278,19 +253,24 @@ func Walk(roots []Root, ex *Excluder, onErr func(string, error)) ([]*File, *Stat
 	roots, stats.SkippedRoots = dedupeRoots(roots)
 
 	for _, root := range roots {
-		err := filepath.WalkDir(root.Scan, func(path string, d fs.DirEntry, err error) error {
+		root, err := openRoot(root)
+		if err != nil {
+			return nil, nil, err
+		}
+		err = filepath.WalkDir(root.Scan, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
-				atomic.AddInt64(&stats.Errors, 1)
+				if path == root.Scan {
+					return fmt.Errorf("root %s: %w", root.Scan, err)
+				}
+				stats.Errors++
 				onErr(path, err)
+				out = append(out, &File{Path: root.rewrite(path), Unreadable: true})
 				if d != nil && d.IsDir() {
 					return fs.SkipDir
 				}
 				return nil
 			}
-			// Exclusions are matched against the canonical path, so an exclude
-			// file written for /storage keeps working when the scan actually
-			// runs against a snapshot of it.
-			canonical := root.rewrite(path)
+			canonical := root.rewrite(path) // what exclusions match, whatever the snapshot is called (DESIGN §7)
 			if path != root.Scan && ex.Match(canonical) {
 				stats.Excluded++
 				if d.IsDir() {
@@ -307,6 +287,7 @@ func Walk(roots []Root, ex *Excluder, onErr func(string, error)) ([]*File, *Stat
 			if err != nil {
 				stats.Errors++
 				onErr(path, err)
+				out = append(out, &File{Path: canonical, Unreadable: true})
 				return nil
 			}
 
@@ -320,38 +301,26 @@ func Walk(roots []Root, ex *Excluder, onErr func(string, error)) ([]*File, *Stat
 				sf.Real = path
 			}
 
-			if info.Mode()&fs.ModeSymlink != 0 {
-				if target, err := os.Readlink(path); err == nil {
-					sf.Link = target
+			if !info.Mode().IsRegular() { // symlinks and specials: no data to write
+				if info.Mode()&fs.ModeSymlink != 0 {
+					stats.Symlinks++
 				}
-
-				sf.Size = 0
-				stats.Symlinks++
-				out = append(out, sf)
-				return nil
-			}
-
-			if !info.Mode().IsRegular() {
-				// Sockets, devices, fifos: recorded so restore can recreate
-				// them, but they carry no data.
 				sf.Size = 0
 				out = append(out, sf)
 				return nil
 			}
 
-			if st, ok := info.Sys().(*syscall.Stat_t); ok {
-				sf.Dev, sf.Ino, sf.Nlink = uint64(st.Dev), st.Ino, uint64(st.Nlink)
-				sf.CTime = st.Ctim.Nano()
-				if sf.Nlink > 1 {
-					key := [2]uint64{sf.Dev, sf.Ino}
-					if first, dup := seen[key]; dup {
-						sf.HardLinkTo = first // canonical path of the copy holding the data
-						stats.HardLinks++
-						out = append(out, sf)
-						return nil
-					}
-					seen[key] = canonical
+			st := info.Sys().(*syscall.Stat_t)
+			sf.Ino, sf.CTime = st.Ino, st.Ctim.Nano()
+			if st.Nlink > 1 {
+				key := [2]uint64{uint64(st.Dev), st.Ino}
+				if first, dup := seen[key]; dup {
+					sf.HardLinkTo = first
+					stats.HardLinks++
+					out = append(out, sf)
+					return nil
 				}
+				seen[key] = canonical
 			}
 
 			stats.Files++

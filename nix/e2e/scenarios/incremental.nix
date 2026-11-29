@@ -1,17 +1,3 @@
-# A second cycle over a tree that changed underneath it.
-#
-# Two things here are worth a VM rather than a temp directory.
-#
-# Change detection reads ctime, and ctime is a real filesystem's business:
-# DESIGN §6 turns on ctime being nanoseconds while mtime is seconds, and the
-# scenario reproduces the exact case that asymmetry exists for — same size,
-# same mtime, different bytes — on ext4 rather than on whatever the developer's
-# working tree happens to be mounted with.
-#
-# And a generation is only meaningful across media that persist between runs.
-# Restoring generation 1 after generation 2 has been written means reading the
-# older bytes off the older cartridge, which needs the cartridges to still
-# exist as separate things.
 { lib, pkgs }:
 
 {
@@ -49,9 +35,8 @@
     with subtest("re-planning an unchanged tree finds nothing to write"):
         out = kura(
             machine, "plan",
-            "-root", STORAGE, "-workdir", WORKDIR, "-out", "-",
+            "-root", STORAGE, "-workdir", WORKDIR, "-dry-run",
             "-capacity", "48MB", "-max-group", "16MB",
-            "-start", len(gen1) + 1,
         )
         counts = delta_counts(out)
         assert counts["new"] == 0, f"a stable tree reported {counts['new']} new files"
@@ -59,8 +44,7 @@
         assert counts["deleted"] == 0, f"a stable tree reported {counts['deleted']} deletions"
 
     with subtest("content changed behind an unchanged size and mtime is still caught"):
-        # The whole point of DESIGN §6. An mtime-only check passes every one of
-        # these files.
+        # DESIGN §6: an mtime-only check passes every one of these files
         changes = json.loads(
             mktree(machine, "mutate", STORAGE, "--seed", 42, "--modify", 5, "--preserve-mtime")
         )
@@ -68,9 +52,8 @@
 
         out = kura(
             machine, "plan",
-            "-root", STORAGE, "-workdir", WORKDIR, "-out", "-",
+            "-root", STORAGE, "-workdir", WORKDIR, "-dry-run",
             "-capacity", "48MB", "-max-group", "16MB",
-            "-start", len(gen1) + 1,
         )
         assert_contains(out, "ctime or inode mismatch", "suspect report")
         assert_contains(out, "an mtime-only check would have missed these", "ctime attribution")
@@ -88,7 +71,6 @@
             machine, "plan",
             "-root", STORAGE, "-workdir", WORKDIR,
             "-capacity", "48MB", "-max-group", "16MB",
-            "-start", len(gen1) + 1,
         )
         counts = delta_counts(out)
         assert counts["new"] == 6, f"expected 6 new, report said {counts['new']}"
@@ -107,37 +89,24 @@
     with subtest("history records both generations"):
         out = kura(machine, "history", "-workdir", WORKDIR)
         machine.log(out)
-        assert_contains(out, "GEN", "history header")
+        rows = history_rows(out)
+        assert list(rows) == [1, 2], f"history lists generations {list(rows)}"
+        assert rows[2][1] == gen2, f"generation 2 names volumes {rows[2][1]}, not {gen2}"
 
     with subtest("at-gen counts the tree as it stood, not as it stands"):
-        # Flags before the generation: at-gen takes it as a positional
-        # argument, and Go's flag package stops parsing at the first one.
-        #
-        # It reports a per-volume summary rather than a file listing, so the
-        # assertion here is on the counts. That a *particular* file came back
-        # with its old bytes is proved by the restore comparison below, which
-        # is the stronger check anyway.
         old = kura(machine, "at-gen", "-workdir", WORKDIR, "1")
         new = kura(machine, "at-gen", "-workdir", WORKDIR, "2")
         n_old = state_file_count(old)
         n_new = state_file_count(new)
 
-        # Regression: deletions used to be detected, counted, reported as
-        # "tombstoned, data retained" and then discarded, because nothing
-        # outside test fixtures ever set catalog.Record.DeletedGen. The count
-        # rose by the additions and was never reduced by the deletions.
+        # regression: deletions were counted and reported, then discarded, so the count never fell
         assert n_new == n_old - 4 + 6, (
             f"generation 1 held {n_old} files, generation 2 holds {n_new}; "
             f"expected {n_old - 4 + 6} after 4 deletions and 6 additions"
         )
 
     with subtest("restoring the newest generation reproduces the tree as it is now"):
-        # The costly half of the same regression: without a tombstone the
-        # deleted files were still current records, so a restore of the newest
-        # generation put them back. A restore has to reproduce the tree, not
-        # the union of every tree there has ever been.
-        # Every cartridge in turn; each restore produces whatever the volume
-        # in the drive happens to hold.
+        # regression: without a tombstone, a restore of the newest generation put deleted files back
         all_slots = list(range(1, slot))
         for s in all_slots:
             restore_volume(machine, s, "/tmp/restore-now")
@@ -147,9 +116,6 @@
             machine.fail(f"test -e {shlex.quote(os.path.join(restored_path('/tmp/restore-now'), gone))}")
 
     with subtest("restoring generation 1 reproduces the tree as it was"):
-        # The deleted files come back, the modified ones come back with their
-        # old bytes, and the ones added afterwards are absent. That is what a
-        # generation is for.
         for s in all_slots:
             restore_volume(machine, s, "/tmp/restore-gen1", "-at-gen", "1")
         assert_trees_identical(machine, GEN1_COPY, restored_path("/tmp/restore-gen1"))

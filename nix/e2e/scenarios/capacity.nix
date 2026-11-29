@@ -1,34 +1,16 @@
-# The medium is smaller than the plan believed.
-#
-# This is the scenario that most justifies a VM. Everywhere else a volume's
-# capacity is a number kura declares to itself, and a test can only check that
-# kura's own arithmetic is self-consistent. Here the cartridge is a real block
-# device with a real filesystem, so when the plan over-promises it is the
-# kernel that says no — and what matters is that the failure is loud,
-# attributed, and leaves nothing claiming to have succeeded.
-#
-# The assumption underneath is recorded in CLAUDE.md as an assumption: "LTO-6
-# usable capacity ≈ 2.5 TB — do not assume; read free space from the mounted
-# filesystem". Until that is read from the mount, a plan can be wrong about the
-# medium, and this is what happens when it is.
 { lib, pkgs }:
 
 {
   description = "a plan that over-promises the medium fails loudly and records nothing";
 
-  cartridges = [
-    64 # deliberately too small for the plan below
-    256
-    256
-    256
-  ];
+  cartridges = [ 64 ]; # too small for the plan below
   memorySize = 1024;
 
   script = ''
     machine.start()
     machine.wait_for_unit("multi-user.target")
 
-    with subtest("a tree larger than the smallest cartridge"):
+    with subtest("a tree larger than the cartridge"):
         files, total = make_source(machine, spec="tiny=150,small=100,medium=6", seed=53)
         machine.log(f"source: {files} files, {total} bytes")
 
@@ -41,59 +23,52 @@
         p = read_json(machine, plan_path())
         assert len(p["volumes"]) == 1, f"expected a single-volume plan, got {len(p['volumes'])}"
         vol = p["volumes"][0]
-        # Without this the last object can fill the volume exactly and leave
-        # nowhere for the header and catalog, so the write fails on its own
-        # bookkeeping.
-        assert vol["reserved"] > 0, f"nothing reserved for metadata: {vol}"
+        # reserved counts the default 1% headroom too, 1.6 MB here
+        assert vol["reserved"] > 1_600_000, f"nothing reserved for metadata beyond the headroom: {vol}"
         assert vol["used"] <= vol["capacity"], f"plan overfills its own volume: {vol}"
 
     with subtest("writing it to a cartridge that cannot hold it fails against the device"):
         blank(machine, 1)
-        mount = load(machine, 1)
-        status, out = kura_status(machine, "write", "-workdir", WORKDIR, "-mount", mount, "-quiet")
-        unload(machine)
-
-        assert status != 0, f"a write past the end of the medium reported success:\n{out}"
+        out = write_volume(machine, 1, "-quiet", fails=True)
         assert_contains(out, "no space left on device", "the device's own refusal")
 
     with subtest("nothing is recorded for a volume that did not finish"):
-        # The catalog is written only after archive.Write returns cleanly, so a
-        # failed write leaves no record claiming the data is safe. That is the
-        # property that matters: an archive may lose a write, but it must never
-        # believe it holds something it does not.
         out = kura(machine, "volumes", "-workdir", WORKDIR)
         assert_contains(out, "no volumes recorded yet", "inventory after a failed write")
 
-    with subtest("a plan sized to the medium writes, verifies and restores"):
+    with subtest("the device running out stops the write rather than skipping file after file"):
+        # objects only, so ENOSPC lands on an object rather than a container;
+        # regression: it came back as one more unwritable file, and the write went on
+        objects = "/var/lib/kura/objects"
         kura(
             machine, "plan",
-            "-root", STORAGE, "-workdir", WORKDIR,
-            "-capacity", "48MB", "-max-group", "16MB",
+            "-root", STORAGE, "-workdir", objects,
+            "-capacity", "160MB", "-max-group", "32MB", "-tar-below", "0",
         )
-        volumes = plan_volumes(machine)
-        assert len(volumes) >= 2, f"expected several volumes at 48MB, got {volumes}"
+        blank(machine, 1)
+        out = write_volume(machine, 1, "-quiet", workdir=objects, fails=True)
+        assert_contains(out, "volume full", "the full device named as a full volume")
+        assert "could not be written" not in out, f"the full device was reported file by file:\n{out}"
 
-        for i, vid in enumerate(volumes):
-            slot = i + 2  # the 64MB cartridge in slot 1 is not usable here
-            blank(machine, slot)
-            write_volume(machine, slot)
+    with subtest("a plan with no room on its volumes is refused rather than handed to write"):
+        # regression: headroom that left no usable space planned no volumes, and write called the cycle done
+        out = kura(
+            machine, "plan",
+            "-root", STORAGE, "-workdir", WORKDIR,
+            "-capacity", "48MB", "-max-group", "16MB", "-headroom", "48MB",
+            fails=True,
+        )
+        assert_contains(out, "leave nothing of a", "the plan with no room")
+        assert len(plan_volumes(machine)) == 1, "the refused plan replaced the current one"
 
-        for i, vid in enumerate(volumes):
-            assert_contains(verify_volume(machine, i + 2), "Clean.", f"verify of {vid}")
-
-        for i, vid in enumerate(volumes):
-            restore_volume(machine, i + 2, "/tmp/restored")
-        assert_trees_identical(machine, STORAGE, restored_path("/tmp/restored"))
-
-    with subtest("each written volume kept room to spare, index included"):
-        for i, vid in enumerate(volumes):
-            mount = load(machine, i + 2)
-            free = free_bytes(machine)
-            catalogs = int(machine.succeed(
-                f"ls -1 {mount}/generations/g0001/catalog.*.jsonl.gz | wc -l"
-            ).strip())
-            unload(machine)
-            assert free > 0, f"{vid} has no free space left"
-            assert catalogs >= 2, f"{vid} carries {catalogs} catalog copies"
+    with subtest("a split threshold that rounds to nothing is refused"):
+        # 0.4 parses to zero bytes, and a zero-byte hole taken for a usable one cut zero-byte fragments forever
+        out = kura(
+            machine, "plan",
+            "-root", STORAGE, "-workdir", WORKDIR,
+            "-capacity", "48MB", "-allow-split", "-split-min", "0.4",
+            fails=True,
+        )
+        assert_contains(out, "-split-min must be at least 1 byte", "the refusal")
   '';
 }

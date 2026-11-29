@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -10,20 +11,11 @@ import (
 	"kura/internal/archive"
 	"kura/internal/catalog"
 	"kura/internal/plan"
-	"kura/internal/volume/filevol"
+	"kura/internal/volume"
 	"kura/internal/workdir"
 )
 
-// The tests in this file drive the real commands in-process — runPlan, then
-// runWrite once per volume with a fresh cartridge each time — with the workdir
-// under KURA_HOME and nothing named, exactly as an operator runs a cycle. They
-// exist because the holes they document are only visible across the whole
-// cycle: each layer below is correct on its own, and the file falls out of the
-// archive in the seam between them.
-//
-// runPlan and runWrite exit the process on a refusal, so a scenario that
-// expects one belongs in the VM suite. These cover the success path, where the
-// question is what the catalog says afterwards.
+// runPlan and runWrite exit on a refusal, so a cycle drives only the success path.
 type cycle struct {
 	t     *testing.T
 	root  string
@@ -44,6 +36,33 @@ func newCycle(t *testing.T) *cycle {
 	return c
 }
 
+func writeTree(t *testing.T, root string, spec map[string]int) {
+	t.Helper()
+	for rel, size := range spec {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, size)
+		for i := range buf {
+			buf[i] = byte((i*7 + len(rel)) % 251)
+		}
+		if err := os.WriteFile(p, buf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func moveFile(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (c *cycle) workdir() workdir.Dir {
 	c.t.Helper()
 	d, err := workdir.Resolve("", "")
@@ -53,11 +72,9 @@ func (c *cycle) workdir() workdir.Dir {
 	return d
 }
 
-// plan runs `kura plan` with the flags an operator would leave at their
-// defaults, which is the point: nothing here passes -start.
 func (c *cycle) plan() *plan.Plan {
 	c.t.Helper()
-	runPlan([]string{"-root", c.root, "-capacity", "50MB", "-headroom", "0", "-quiet"})
+	runPlan(planFlags([]string{"-root", c.root, "-capacity", "50MB", "-headroom", "0", "-quiet"}))
 	p, err := loadPlan(c.workdir().Plan())
 	if err != nil {
 		c.t.Fatal(err)
@@ -65,13 +82,10 @@ func (c *cycle) plan() *plan.Plan {
 	return p
 }
 
-// writeAll runs `kura write` once per volume of the plan, each against a blank
-// cartridge in a fresh slot. A plan with no volumes is still written once,
-// because a generation that only removed or moved files has to be recorded.
 func (c *cycle) writeAll(p *plan.Plan) {
 	c.t.Helper()
-	if len(p.Volumes) == 0 {
-		runWrite([]string{"-mount", c.shelf, "-allow-any-dir", "-quiet"})
+	if len(p.Volumes) == 0 { // nothing to place, still a generation to record
+		runWrite(writeFlags([]string{"-mount", c.shelf, "-allow-any-dir", "-quiet"}))
 		return
 	}
 	for range p.Volumes {
@@ -80,8 +94,16 @@ func (c *cycle) writeAll(p *plan.Plan) {
 		if err := os.MkdirAll(slot, 0o755); err != nil {
 			c.t.Fatal(err)
 		}
-		runWrite([]string{"-mount", slot, "-allow-any-dir", "-quiet"})
+		runWrite(writeFlags([]string{"-mount", slot, "-allow-any-dir", "-quiet"}))
 	}
+}
+
+func entries(p *plan.Plan) int {
+	n := 0
+	for _, v := range p.Volumes {
+		n += len(v.Entries)
+	}
+	return n
 }
 
 func (c *cycle) catalog() *catalog.Catalog {
@@ -93,16 +115,8 @@ func (c *cycle) catalog() *catalog.Catalog {
 	return cat
 }
 
-// TestARenamedFileStaysInTheArchive documents a hole in the seam between the
-// scan and the writer.
-//
-// Diff recognises a moved file and puts the pair in Delta.Reused, so nothing
-// is written for it — correct, the bytes are on media. Finalize then keeps
-// only the count, the plan file has no field for the pair, and write has
-// nothing to record. The vacated path is tombstoned, the new path is never
-// written and never recorded, and the report says the bytes were "avoided".
-// The file is in no generation from then on, and the next plan matches it and
-// drops it again; only -match off, which rewrites it, gets it back.
+// TestARenamedFileStaysInTheArchive: a move tombstoned the old path and never
+// recorded the new one.
 func TestARenamedFileStaysInTheArchive(t *testing.T) {
 	c := newCycle(t)
 	writeTree(t, c.root, map[string]int{"Movie/film.mkv": 3 << 20, "Docs/notes.md": 900})
@@ -113,9 +127,9 @@ func TestARenamedFileStaysInTheArchive(t *testing.T) {
 	moveFile(t, old, renamed)
 
 	p := c.plan()
-	if p.Summary.ReusedFiles != 1 || p.Summary.NewFiles != 0 {
-		t.Fatalf("this test needs the scan to match the moved file against its existing copy, got reused=%d new=%d",
-			p.Summary.ReusedFiles, p.Summary.NewFiles)
+	if len(p.Reused) != 1 || entries(p) != 0 {
+		t.Fatalf("this test needs the scan to match the moved file against its existing copy, got reused=%d to write=%d",
+			len(p.Reused), entries(p))
 	}
 	c.writeAll(p)
 
@@ -132,54 +146,45 @@ func TestARenamedFileStaysInTheArchive(t *testing.T) {
 		t.Errorf("the vacated path %s is still live", old)
 	}
 
-	// And it stays recorded: the next plan must not match it all over again.
 	next := c.plan()
-	if next.Summary.ReusedFiles != 0 || next.Summary.NewFiles != 0 {
-		t.Errorf("the cycle after the move still sees the file as reused=%d new=%d; it was never recorded",
-			next.Summary.ReusedFiles, next.Summary.NewFiles)
+	if len(next.Reused) != 0 || entries(next) != 0 {
+		t.Errorf("the cycle after the move still sees the file as reused=%d to write=%d; it was never recorded",
+			len(next.Reused), entries(next))
 	}
 }
 
-// TestARefreshedRecordSettlesOnStatDataNextCycle is the cheaper half of the
-// same seam. A file whose ctime moved but whose content was verified identical
-// lands in Delta.Refreshed, which exists so the catalog can take the new ctime
-// and the next cycle can settle the file from stat data alone. Nothing carries
-// it, so after a chmod -R every file is re-read in full on every cycle forever.
+// TestARefreshedRecordSettlesOnStatDataNextCycle: after a chmod -R every file
+// was re-read in full on every cycle.
 func TestARefreshedRecordSettlesOnStatDataNextCycle(t *testing.T) {
 	c := newCycle(t)
 	writeTree(t, c.root, map[string]int{"a.bin": 2 << 20, "b.bin": 3 << 20})
 	c.writeAll(c.plan())
 
-	// A permission change: ctime moves, size, mtime and content do not.
 	if err := os.Chmod(filepath.Join(c.root, "a.bin"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	p := c.plan()
-	if p.Summary.HashedFiles != 1 || p.Summary.ModifiedFiles != 0 {
-		t.Fatalf("this test needs the file read once and found identical, got hashed=%d modified=%d",
-			p.Summary.HashedFiles, p.Summary.ModifiedFiles)
+	if len(p.Refreshed) != 1 || entries(p) != 0 {
+		t.Fatalf("this test needs the file read and found identical, got refreshed=%d to write=%d",
+			len(p.Refreshed), entries(p))
 	}
 	c.writeAll(p)
 
 	next := c.plan()
-	if next.Summary.HashedFiles != 0 {
-		t.Errorf("a file verified identical last cycle was read again (%d hashed); the refreshed ctime never reached the catalog",
-			next.Summary.HashedFiles)
+	if len(next.Refreshed) != 0 {
+		t.Errorf("a file verified identical last cycle was read again (%d refreshed); the new ctime never reached the catalog",
+			len(next.Refreshed))
 	}
 }
 
-// TestPlanNeverReusesAVolumeIDTheArchiveHasWritten: plan numbers volumes from
-// -start, which defaults to 1 on every run and is never checked against the
-// catalog, so the second generation names LTO001 again. Two cartridges then
-// answer to one ID — verify of either marks the other's records lost — or the
-// gen-1 cartridge is accepted for gen 2 and a modified file is "resumed" from
-// its old bytes. The e2e suite passes -start by hand to avoid it.
+// TestPlanNeverReusesAVolumeIDTheArchiveHasWritten: the second generation
+// named its first volume LTO001 again, so two cartridges answered to one ID.
 func TestPlanNeverReusesAVolumeIDTheArchiveHasWritten(t *testing.T) {
 	c := newCycle(t)
 	writeTree(t, c.root, map[string]int{"a/one.bin": 3 << 20})
 	c.writeAll(c.plan())
 
-	writeTree(t, c.root, map[string]int{"b/two.bin": 4 << 20}) // something for generation 2 to write
+	writeTree(t, c.root, map[string]int{"b/two.bin": 4 << 20})
 	p := c.plan()
 	if len(p.Volumes) == 0 {
 		t.Fatal("generation 2 has nothing to write; the test needs a volume")
@@ -197,48 +202,99 @@ func TestPlanNeverReusesAVolumeIDTheArchiveHasWritten(t *testing.T) {
 	}
 }
 
-// TestFirstWriteRefusesAForeignCartridge: a new archive's first write starts
-// from a catalog with no ID. ensureArchiveID adopts whatever kura.archive.json
-// the loaded cartridge carries and persists it before Reconcile runs, so the
-// foreign check that follows compares the medium against an ID just copied
-// from it and passes. With the default prefix both archives own an LTO001, so
-// the volume check passes too: A's files land on B's cartridge under B's
-// identity, A's catalog is hijacked, and A's own plan is refused afterwards.
-//
-// The plan is the evidence that was ignored: it names the archive its workdir
-// was created for.
+// TestFirstWriteRefusesAForeignCartridge: a catalog that had lost its ID let a
+// write put this archive's files on another archive's cartridge.
 func TestFirstWriteRefusesAForeignCartridge(t *testing.T) {
 	ctx := context.Background()
 	drive := filepath.Join(t.TempDir(), "drive")
-	b := filevol.New(0)
-	if err := b.Load(drive); err != nil {
-		t.Fatal(err)
-	}
-	vol, err := b.Open(ctx)
+	vol, err := volume.Open(drive, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer b.Release(ctx)
+	defer vol.Close()
 
-	// Somebody else's cartridge, in the drive.
-	if _, err := archive.Reconcile(ctx, vol, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "LTO001", 1, false); err != nil {
+	if _, err := archive.Reconcile(ctx, vol, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "LTO001", 1); err != nil {
 		t.Fatal(err)
 	}
 
-	// Our archive, about to write its first volume: the catalog has no ID
-	// yet, the plan carries the one the workdir was named by.
 	cat := catalog.New()
 	p := &plan.Plan{Archive: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ID: "plan-a"}
 	catalogPath := filepath.Join(t.TempDir(), "catalog.jsonl.gz")
 
-	err = ensureArchiveID(ctx, cat, vol, p, catalogPath, false)
-	if err == nil {
-		t.Fatalf("a cartridge belonging to archive bbbb was adopted as the identity of archive aaaa")
+	if err := ensureArchiveID(cat, p, catalogPath); err != nil {
+		t.Fatal(err)
 	}
-	if cat.Header.Archive == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
-		t.Error("the catalog now names the other archive")
+	if cat.Header.Archive != p.Archive {
+		t.Fatalf("the catalog took %q, not the plan's archive", cat.Header.Archive)
 	}
-	if _, err := os.Stat(catalogPath); err == nil {
-		t.Error("the hijacked identity was persisted before any check ran")
+	pv := &plan.Volume{ID: "LTO001"}
+	if _, err := archive.Write(ctx, vol, pv, cat, archive.Options{Archive: cat.Header.Archive, Generation: 1, Plan: p.ID}); !errors.Is(err, archive.ErrForeign) {
+		t.Fatalf("a cartridge belonging to archive bbbb was written by archive aaaa: %v", err)
 	}
+}
+
+// TestAMoveOntoBytesLostSincePlanningIsRecordedLost: a move matched to bytes a
+// scrub then found damaged was recorded as protected.
+func TestAMoveOntoBytesLostSincePlanningIsRecordedLost(t *testing.T) {
+	c := newCycle(t)
+	writeTree(t, c.root, map[string]int{"Movie/film.mkv": 3 << 20})
+	c.writeAll(c.plan())
+
+	old := filepath.Join(c.root, "Movie/film.mkv")
+	renamed := filepath.Join(c.root, "Film/film.mkv")
+	moveFile(t, old, renamed)
+	p := c.plan()
+	if len(p.Reused) != 1 {
+		t.Fatalf("this test needs the move to be matched against the existing copy, got reused=%d", len(p.Reused))
+	}
+
+	cat := c.catalog()
+	rec, ok := cat.Lookup(old)
+	if !ok {
+		t.Fatal("the original is not in the catalog")
+	}
+	rec.MarkLost(catalog.Lost{Gen: 1, Reason: catalog.LostMedia, Detail: "digest mismatch"})
+	if err := catalog.Write(c.workdir().Catalog(), cat.Header, cat.Records); err != nil {
+		t.Fatal(err)
+	}
+
+	c.writeAll(p)
+
+	got, ok := c.catalog().Lookup(renamed)
+	if !ok {
+		t.Fatalf("%s is in no generation", renamed)
+	}
+	if !got.IsLost() {
+		t.Errorf("%s was recorded as protected by bytes a scrub had already found unreadable", renamed)
+	}
+	next := c.plan()
+	if entries(next) != 1 {
+		t.Errorf("the next plan should write the moved file again, got %d entries", entries(next))
+	}
+}
+
+// TestADeletionOnlyGenerationIsDated: a cycle that wrote no volume got no
+// timeline entry.
+func TestADeletionOnlyGenerationIsDated(t *testing.T) {
+	c := newCycle(t)
+	writeTree(t, c.root, map[string]int{"a.bin": 4096, "b.bin": 4096})
+	c.writeAll(c.plan())
+	if err := os.Remove(filepath.Join(c.root, "b.bin")); err != nil {
+		t.Fatal(err)
+	}
+	p := c.plan()
+	if len(p.Volumes) != 0 {
+		t.Fatalf("a cycle that only deleted planned %d volumes", len(p.Volumes))
+	}
+	c.writeAll(p)
+
+	for _, g := range c.catalog().Header.Timeline {
+		if g.Gen == p.Generation {
+			if g.Written == "" || g.Plan != p.ID || len(g.Volumes) != 0 {
+				t.Errorf("generation %d in the timeline: %+v", p.Generation, g)
+			}
+			return
+		}
+	}
+	t.Errorf("generation %d is not in the timeline", p.Generation)
 }

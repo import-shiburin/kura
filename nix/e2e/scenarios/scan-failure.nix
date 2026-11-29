@@ -1,15 +1,4 @@
-# A scan that could not see the tree.
-#
-# Deletion detection is "every live path the walk did not find", so the walk
-# not finding anything has to mean the walk failed, never that the tree is
-# empty. A mistyped -root, a snapshot path that is not mounted this morning, a
-# root that is a symlink to the dataset — each scans as zero files, and the
-# next write tombstones the whole archive without needing a cartridge.
-#
-# Recovery is not a re-scan: with the default matching, everything comes back
-# as "already written" and is dropped (see rename.nix). It is a rewrite.
-#
-# Both refusals here end in os.Exit, which is why this is a VM scenario.
+# Deletions are every live path the walk did not find, so a walk that finds nothing has to be a failure.
 { lib, pkgs }:
 
 {
@@ -41,34 +30,77 @@
         assert n1 == files
 
     with subtest("a root that does not exist is refused, not scanned as empty"):
-        status, out = kura_status(
+        out = kura(
             machine, "plan",
             "-root", f"{STORAGE}-typo", "-workdir", WORKDIR,
             "-capacity", "48MB", "-max-group", "16MB",
-            "-start", len(gen1) + 1,
+            fails=True,
         )
-        assert status != 0, (
-            f"a plan over a root that does not exist succeeded; it would tombstone every path at the next write:\n{out}"
-        )
+        assert_contains(out, "no such file or directory", "the missing root")
         assert read_json(machine, plan_path())["generation"] == 1, "the failed plan replaced the current one"
+
+    with subtest("a root the scan finds empty is refused, not recorded as deleted"):
+        # a source that failed to mount leaves an empty directory that walks cleanly
+        machine.succeed("mkdir -p /srv/unmounted")
+        out = kura(
+            machine, "plan",
+            "-root", f"/srv/unmounted={STORAGE}", "-workdir", WORKDIR,
+            "-capacity", "48MB", "-max-group", "16MB",
+            fails=True,
+        )
+        assert_contains(out, "-allow-empty-root", "the way past is named")
+        assert read_json(machine, plan_path())["generation"] == 1, "the refused plan replaced the current one"
 
     with subtest("a root reached through a symlink is walked"):
         machine.succeed(f"ln -s {STORAGE} /srv/link")
         out = kura(
             machine, "plan",
-            "-root", f"/srv/link={STORAGE}", "-workdir", WORKDIR, "-out", "-",
+            "-root", f"/srv/link={STORAGE}", "-workdir", WORKDIR, "-dry-run",
             "-capacity", "48MB", "-max-group", "16MB",
-            "-start", len(gen1) + 1,
         )
         counts = delta_counts(out)
-        assert counts.get("deleted", 0) == 0, (
+        assert counts["deleted"] == 0, (
             f"a root that is a symlink reported the tree behind it as deleted: {counts}"
         )
-        assert counts.get("unchanged", 0) == files, (
-            f"a root that is a symlink found {counts.get('unchanged', 0)} of {files} files: {counts}"
+        assert counts["unchanged"] == files, (
+            f"a root that is a symlink found {counts['unchanged']} of {files} files: {counts}"
         )
 
+    with subtest("a child mount is remembered by the plan that found files on it"):
+        machine.succeed(f"mkdir -p {STORAGE}/child && mount -t tmpfs -o size=4m tmpfs {STORAGE}/child")
+        machine.succeed(f"for i in 1 2 3; do head -c 1000 /dev/urandom > {STORAGE}/child/f$i; done")
+        kura(
+            machine, "plan",
+            "-root", STORAGE, "-workdir", WORKDIR,
+            "-capacity", "48MB", "-max-group", "16MB",
+        )
+        planned = read_json(machine, plan_path())["id"]
+        remembered = read_json(machine, f"{WORKDIR}/source-mounts.json")
+        assert remembered == [f"{STORAGE}/child"], f"the plan remembered {remembered}"
+
+    with subtest("a child mount that fails under a root with other files is refused"):
+        # the rest of the root is intact, so the empty-root refusal has nothing to see
+        machine.succeed(f"umount {STORAGE}/child && touch {STORAGE}/child/written-meanwhile")
+        out = kura(
+            machine, "plan",
+            "-root", STORAGE, "-workdir", WORKDIR,
+            "-capacity", "48MB", "-max-group", "16MB", fails=True,
+        )
+        assert_contains(out, f"{STORAGE}/child was a mount point at the last plan", "the missing mount")
+        assert read_json(machine, plan_path())["id"] == planned, "the refused plan replaced the current one"
+
+    with subtest("-allow-empty-root plans past a mount that really is gone"):
+        kura(
+            machine, "plan",
+            "-root", STORAGE, "-workdir", WORKDIR,
+            "-capacity", "48MB", "-max-group", "16MB", "-allow-empty-root",
+        )
+        remembered = read_json(machine, f"{WORKDIR}/source-mounts.json")
+        assert remembered == [], f"a mount the operator said is gone is still remembered: {remembered}"
+
     with subtest("nothing was tombstoned by any of that"):
-        assert state_file_count(kura(machine, "at-gen", "-workdir", WORKDIR, "1")) == n1
+        # nothing was written, so the plan left in the workdir is what the next write would tombstone
+        deleted = read_json(machine, plan_path()).get("deleted")
+        assert not deleted, f"the plan left in the workdir records deletions: {deleted}"
   '';
 }

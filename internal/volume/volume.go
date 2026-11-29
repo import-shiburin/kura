@@ -1,162 +1,206 @@
-// Package volume is the seam between the archive and the media it lives on.
-//
-// Everything above this package — planning, packing, the catalog, generations,
-// encryption, verification — is medium-agnostic. Everything a particular medium
-// needs to be told is behind these two interfaces. The split between Backend
-// and Volume mirrors the physical arrangement: a device persists and volumes
-// come and go through it, one at a time, by hand.
 package volume
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
-	"time"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
 )
 
-var (
-	// ErrNoVolume means the device has nothing loaded.
-	ErrNoVolume = errors.New("no volume loaded")
-	// ErrNotFound means the named object is not on this volume.
-	ErrNotFound = errors.New("object not found")
-	// ErrVolumeFull means the object will not fit in the space remaining.
-	ErrVolumeFull = errors.New("volume full")
-	// ErrReadOnly means the volume cannot be written to.
-	ErrReadOnly = errors.New("volume is read-only")
-)
-
-// Backend is a device that presents one volume at a time: a tape drive, an
-// optical drive, a dock for rotating disks, or a directory standing in for any
-// of them.
-type Backend interface {
-	// Name identifies the backend in logs and errors.
-	Name() string
-
-	// Open mounts whatever volume is currently loaded. It returns ErrNoVolume
-	// when the device is empty, which is an ordinary condition rather than a
-	// failure — the operator has simply not inserted anything yet.
-	Open(ctx context.Context) (Volume, error)
-
-	// Release unmounts and ejects, so the operator can swap media. It must be
-	// safe to call when nothing is loaded.
-	Release(ctx context.Context) error
-
-	// Health reports what the device knows about itself and the loaded medium.
-	//
-	// This cannot be answered through the filesystem. Every correction happens
-	// below us and is invisible: the drive's ECC either succeeds, in which case
-	// the read simply works, or it fails, in which case we get EIO. A backend
-	// that only holds a mount point can never return anything but
-	// StatusUnknown.
-	//
-	// Answering it properly needs the device itself alongside the mount — SCSI
-	// LOG SENSE and MAM for tape, SMART for a disk — which generally means raw
-	// device access and elevated privileges. Backends that have it should
-	// return real numbers; those that do not must say StatusUnknown rather than
-	// guess. See DESIGN.md §8.1 for the two signals that are observable without
-	// any of that.
-	Health(ctx context.Context) (Health, error)
-}
-
-// Volume is one mounted unit of media.
-//
-// Objects are named, and names may contain slashes: an implementation is free
-// to lay them out as a directory tree or to flatten them, but must return from
-// List exactly the names it was given to Put.
-//
-// There is deliberately no ID method. A volume's identity is written on the
-// volume, in kura.volume.json, and archive.VolumeIDOn is what reads it. A
-// backend cannot answer the question: a drive is a fixed mount point and the
-// cartridge in it is whichever one the operator pushed in, so anything the
-// backend could offer — a directory name, a device path — describes the drive
-// rather than the medium. This was got wrong once. The file backend returned
-// its directory's base name, which made the wrong-cartridge check compare the
-// medium's header against a string chosen by whoever ran mount: it passed only
-// when the operator had already named the mount point after the cartridge they
-// believed was loaded, so it confirmed that belief instead of testing it.
+// Volume is one mounted medium. It has no ID method: identity is on the medium
+// (DESIGN §3.1).
 type Volume interface {
-	// Capacity reports the total and remaining bytes. Free is what Put can
-	// still accept, so an implementation that reserves space for an index
-	// subtracts that here rather than surprising the caller later.
-	Capacity() (total, free int64, err error)
-
-	// Put writes an object. The reader must yield exactly size bytes; a
-	// mismatch is an error and leaves no object behind. Put is atomic: after a
-	// failure or a crash, the object either exists whole or not at all, so a
-	// resumed run never mistakes a partial write for a finished one.
+	// Put refuses a name already taken: on never-reclaimed media that means the
+	// catalog lost track. It is atomic, not durable; a power cut before Sync can
+	// leave an object full-size and zero-filled.
 	Put(ctx context.Context, name string, size int64, r io.Reader) error
-
-	// Get opens an object for reading.
 	Get(ctx context.Context, name string) (io.ReadCloser, error)
-
-	// Stat reports one object's metadata.
-	Stat(ctx context.Context, name string) (Object, error)
-
-	// List enumerates every object on the volume.
-	List(ctx context.Context) ([]Object, error)
-
-	// Sync flushes whatever index the medium keeps, so that what has been
-	// written survives a power loss.
+	List(ctx context.Context) ([]Object, error) // in name order
 	Sync(ctx context.Context) error
-
-	// Close releases the mount without ejecting.
 	Close() error
 }
 
-// Object is one stored item.
 type Object struct {
-	Name    string
-	Size    int64
-	ModTime time.Time
+	Name string
+	Size int64
 }
 
-// Status is a backend-independent verdict on a device and its medium.
-type Status int
+var ErrVolumeFull = errors.New("volume full")
 
-const (
-	// StatusUnknown means the backend cannot report health, which is the
-	// honest answer for most optical drives and is not itself a problem.
-	StatusUnknown Status = iota
+const tmpDir = ".kura-tmp" // inside the volume, so the rename that completes a Put never crosses filesystems
 
-	StatusHealthy
+// Dir is a volume stored as a directory: the test harness (DESIGN §1.1), and a
+// real backend for an archive on rotating disks.
+type Dir struct {
+	dir      string
+	root     *os.Root // every object goes through it, so no symlink on the medium leads off it
+	capacity int64
+	used     int64
+	tmpMade  bool // a mount that only reads never creates tmpDir
+}
 
-	// StatusDegrading means errors are still being corrected but their rate is
-	// rising.
-	//
-	// It exists because this archive has no redundancy: once a read fails, the
-	// medium's own error correction has already been exhausted and the data is
-	// gone. The only defence is to notice while the volume is still fully
-	// readable and copy it to fresh media — which is what this status is for.
-	// It is a migration trigger, not a repair signal, and it is worth acting on
-	// months before anything becomes unreadable.
-	StatusDegrading
-
-	// StatusNeedsAttention covers the device rather than the medium: cleaning
-	// overdue, a failing drive, errors across every volume rather than one.
-	StatusNeedsAttention
-)
-
-func (s Status) String() string {
-	switch s {
-	case StatusHealthy:
-		return "healthy"
-	case StatusDegrading:
-		return "degrading"
-	case StatusNeedsAttention:
-		return "needs attention"
-	default:
-		return "unknown"
+// Open mounts dir. A non-zero capacity holds the volume to that many bytes,
+// whatever the filesystem has free.
+func Open(dir string, capacity int64) (*Dir, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	d := &Dir{dir: dir, root: root, capacity: capacity}
+	if capacity > 0 {
+		objs, err := d.List(context.Background())
+		if err != nil {
+			root.Close()
+			return nil, err
+		}
+		for _, o := range objs {
+			d.used += o.Size
+		}
+	}
+	return d, nil
 }
 
-// Health is what a backend can say about its device and the loaded medium.
-//
-// Only Status is meaningful to the core; the rest is for the operator to read.
-// Detail is deliberately untyped because the interesting fields differ wildly —
-// TapeAlert flags, SMART attributes, disc quality scans — and inventing a union
-// of them would serve nobody.
-type Health struct {
-	Status           Status
-	CleaningRequired bool
-	Detail           map[string]string
+func (d *Dir) Put(ctx context.Context, name string, size int64, r io.Reader) (err error) {
+	defer func() {
+		if errors.Is(err, syscall.ENOSPC) {
+			err = fmt.Errorf("%w: %w", ErrVolumeFull, err)
+		}
+	}()
+	dst, err := resolve(name)
+	if err != nil {
+		return err
+	}
+	if !d.tmpMade {
+		if err := d.root.RemoveAll(tmpDir); err != nil { // a killed run's partial: on the medium, but uncounted
+			return err
+		}
+		if err := d.root.MkdirAll(tmpDir, 0o755); err != nil {
+			return err
+		}
+		d.tmpMade = true
+	}
+	if _, err := d.root.Lstat(dst); err == nil {
+		return fmt.Errorf("volume: %q already exists on the volume at %s", name, d.dir)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if d.capacity > 0 && d.used+size > d.capacity {
+		return fmt.Errorf("%w: %s needs %d bytes, %d free", ErrVolumeFull, name, size, max(d.capacity-d.used, 0))
+	}
+
+	tmpName := tmpDir + "/put-" + rand.Text()
+	tmp, err := d.root.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer d.root.Remove(tmpName) // a no-op once renamed
+
+	written, err := io.Copy(tmp, io.LimitReader(r, size))
+	switch {
+	case err != nil:
+	case written != size:
+		err = fmt.Errorf("volume: %q declared %d bytes, reader yielded %d", name, size, written)
+	default:
+		var extra [1]byte
+		if n, _ := r.Read(extra[:]); n > 0 {
+			err = fmt.Errorf("volume: %q declared %d bytes, reader yielded more", name, size)
+		}
+	}
+	if cerr := tmp.Close(); err == nil { // no fsync: Put is atomic, Sync is durable (DESIGN §4)
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if err := d.root.MkdirAll(path.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := d.root.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	d.used += size
+	return nil
+}
+
+func (d *Dir) Get(ctx context.Context, name string) (io.ReadCloser, error) {
+	p, err := resolve(name)
+	if err != nil {
+		return nil, err
+	}
+	return d.root.Open(p)
+}
+
+func (d *Dir) List(ctx context.Context) ([]Object, error) {
+	var out []Object
+	err := fs.WalkDir(d.root.FS(), ".", func(p string, e fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case p == tmpDir:
+			return fs.SkipDir
+		case e.IsDir():
+			return nil
+		}
+		fi, err := e.Info()
+		if err != nil {
+			return err
+		}
+		out = append(out, Object{Name: p, Size: fi.Size()})
+		return nil
+	})
+	slices.SortFunc(out, func(a, b Object) int { return strings.Compare(a.Name, b.Name) })
+	return out, err
+}
+
+// Sync flushes every object and every directory naming one: a durable file
+// nothing links to is no better than no file.
+func (d *Dir) Sync(ctx context.Context) error {
+	return fs.WalkDir(d.root.FS(), ".", func(p string, e fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case p == tmpDir:
+			return fs.SkipDir
+		case !e.IsDir() && !e.Type().IsRegular():
+			return nil
+		}
+		f, err := d.root.Open(p)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return f.Sync()
+	})
+}
+
+// Close unmounts, discarding partial writes.
+func (d *Dir) Close() error {
+	var err error
+	if d.tmpMade {
+		d.tmpMade = false
+		err = d.root.RemoveAll(tmpDir)
+	}
+	return errors.Join(err, d.root.Close())
+}
+
+// resolve refuses a name that leaves the volume. Names come from catalogs that
+// may have been read off someone else's medium; the check is lexical, and the
+// os.Root is what stops a symlink already on it.
+func resolve(name string) (string, error) {
+	clean := path.Clean(name)
+	if !filepath.IsLocal(name) || clean == "." || clean == tmpDir || strings.HasPrefix(clean, tmpDir+"/") {
+		return "", fmt.Errorf("volume: object name %q is outside the volume or reserved", name)
+	}
+	return clean, nil
 }

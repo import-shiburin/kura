@@ -1,20 +1,8 @@
-# The cycle from README/CLAUDE.md, performed the way an operator performs it.
-#
-# plan once, then write once per cartridge with a real eject and insert in
-# between, then verify each, then restore and compare byte for byte.
-#
-# The in-process tests already round-trip an archive. What they cannot do is
-# run each volume as its own process against a medium with a real capacity:
-# every `kura write` here starts, writes one volume, and exits before the next
-# cartridge is mounted, which is the contract the whole tool is built around.
 { lib, pkgs }:
 
 {
   description = "plan, write across cartridges, verify, restore, compare";
 
-  # Five cartridges for a plan that should want three. The spare ones are the
-  # point of owning spares, and a scenario that provisions exactly as many as
-  # it needs cannot tell "used them all" from "ran out".
   cartridges = [
     192
     192
@@ -52,8 +40,6 @@
         for slot in range(1, len(volumes) + 1):
             blank(machine, slot)
             write_volume(machine, slot)
-        # Nothing is mounted between runs, so nothing could have been held open
-        # across the swap.
         machine.fail("mountpoint -q /mnt/lto")
 
     with subtest("the on-media layout is what DESIGN describes"):
@@ -64,9 +50,6 @@
         assert_contains(listing, "./generations/g0001", "per-generation metadata")
         assert_contains(listing, "./data", "data objects")
 
-        # The root carries write-once identity and nothing else. Anything with a
-        # mutable field would have to be rewritten every cycle, and on this
-        # medium a rewrite abandons the old blocks rather than replacing them.
         header = read_json(machine, f"{mount}/kura.volume.json")
         assert header["magic"] == "kura-volume", header
         assert header["volume"] == volumes[0], header
@@ -80,8 +63,7 @@
             f"the two headers disagree: {archive_header['archive']} vs {header['archive']}"
         )
 
-        # Written twice, so a volume can lose one copy of its index and still
-        # describe itself (DESIGN §8.1a).
+        # the index twice, DESIGN §8.1a
         copies = int(machine.succeed(
             f"ls -1 {mount}/generations/g0001/catalog.*.jsonl.gz | wc -l"
         ).strip())
@@ -114,47 +96,50 @@
             restore_volume(machine, slot, "/tmp/restored")
         assert_trees_identical(machine, STORAGE, restored_path("/tmp/restored"))
 
+    with subtest("a cartridge mounted read-only verifies and restores"):
+        mount = load(machine, 1)
+        machine.succeed(f"mount -o remount,ro {mount}")
+        assert_contains(kura(machine, "verify", "-workdir", WORKDIR, "-mount", mount), "Clean.", "read-only verify")
+        machine.succeed("mkdir -p /tmp/read-only")
+        kura(machine, "restore", "-workdir", WORKDIR, "-mount", mount, "-into", "/tmp/read-only")
+        unload(machine)
+        assert count_files(machine, "/tmp/read-only") > 0, "the read-only restore produced nothing"
+
     with subtest("history shows the one generation this cycle made"):
-        out = kura(machine, "history", "-workdir", WORKDIR)
-        assert_contains(out, "1", "generation timeline")
+        rows = history_rows(kura(machine, "history", "-workdir", WORKDIR))
+        assert list(rows) == [1], f"history lists generations {list(rows)}"
+        written, written_to = rows[1]
+        assert written != "-", "generation 1 has no date in the timeline"
+        assert written_to == volumes, f"generation 1 names volumes {written_to}, not {volumes}"
 
-    with subtest("a later generation appended to a written cartridge gets its own index"):
-        # Regression. The catalog copies were named by copy number alone, so a
-        # second generation found kura.catalog.000/001 already taken and
-        # skipped them, leaving the cartridge carrying an index that described
-        # only the first cycle. Silent, because nothing reads the on-volume
-        # catalog back until the local one is gone — the one moment it has to
-        # be right.
-        mount = load(machine, 1)
-        before = machine.succeed(f"sha256sum {mount}/generations/g0001/catalog.000.jsonl.gz").split()[0]
+    with subtest("a file a run refused is written by a rerun, and the cartridge's own index lists it"):
+        # a byte appended after planning: size is what a write checks against the plan
+        added = json.loads(mktree(machine, "mutate", STORAGE, "--seed", 78, "--add", 2, "--add-bucket", "medium"))["added"]
+        refused = f"{STORAGE}/{added[0]}"
+        kura(machine, "plan", "-root", STORAGE, "-workdir", WORKDIR, "-capacity", "96MB", "-max-group", "64MB")
+        generation = read_json(machine, plan_path())["generation"]
+        vids = plan_volumes(machine)
+        assert len(vids) == 1, f"two medium files were planned onto {vids}"
+        vid = vids[0]
+        slot = len(volumes) + 1
+        machine.succeed(f"printf x >> {refused}")
+        blank(machine, slot)
+        assert_contains(write_volume(machine, slot, "-quiet", fails=True), "changed since planning", "the refusal")
+        machine.succeed(f"truncate -s -1 {refused}")
+        write_volume(machine, slot, "-quiet", "-volume", vid)
+
+        mount = load(machine, slot)
+        prog = (
+            "import glob,gzip,sys;"
+            "copies=sorted(glob.glob(sys.argv[1]));"
+            "print(gzip.open(copies[0]).read().decode());"
+            "print('=====');"
+            "print(gzip.open(copies[-1]).read().decode())"
+        )
+        copies = f"{mount}/generations/g{generation:04d}/catalog.*.jsonl.gz"
+        first, newest = machine.succeed(f"python3 -c {shlex.quote(prog)} {shlex.quote(copies)}").split("=====")
         unload(machine)
-
-        mktree(machine, "mutate", STORAGE, "--seed", 77, "--add", 3)
-        kura(
-            machine, "plan",
-            "-root", STORAGE, "-workdir", WORKDIR,
-            "-capacity", "96MB", "-max-group", "64MB", "-start", 1,
-        )
-        later = plan_volumes(machine)
-        assert later[0] == volumes[0], (
-            f"generation 2 should append to {volumes[0]}, but plans to start at {later[0]}"
-        )
-        write_volume(machine, 1, "-quiet")
-
-        mount = load(machine, 1)
-        generations = machine.succeed(f"ls {mount}/generations").split()
-        after = machine.succeed(f"sha256sum {mount}/generations/g0001/catalog.000.jsonl.gz").split()[0]
-        unload(machine)
-
-        assert "g0001" in generations and "g0002" in generations, (
-            f"the cartridge should carry one index per generation, has: {generations}"
-        )
-        # Write-once holds: the earlier index is still there to fall back on,
-        # which is the whole reason a rewrite would have been wrong.
-        assert before == after, "appending generation 2 rewrote generation 1's catalog"
-
-    with subtest("the appended volume still verifies and restores"):
-        assert_contains(verify_volume(machine, 1), "Clean.", "verify after appending")
-        restore_volume(machine, 1, "/tmp/appended")
+        assert refused not in first, "the refusing run's own index lists the file it refused"
+        assert refused in newest, f"the newest index on {vid} does not list {refused}"
   '';
 }
